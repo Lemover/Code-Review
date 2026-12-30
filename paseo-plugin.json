@@ -1,0 +1,18 @@
+{
+  "id": "code-review",
+  "name": "Code Review",
+  "icon": "assets/icon.png",
+  "description": "AI code review for local Git, unified patches, and GitHub pull requests.",
+  "requirements": {
+    "paseo": ">=0.20.0"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts",
+      "--workspaces=false"
+    ]
+  ]
+}

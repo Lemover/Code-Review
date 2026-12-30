@@ -1,0 +1,2465 @@
+import type { PluginTheme, RpcOutput } from "@getpaseo/plugin";
+import { useRpc } from "@getpaseo/plugin/client";
+import { Icon, Loading, Markdown, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
+import type { ReactElement } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  processColor,
+  type ScrollView as NativeScrollView,
+} from "react-native";
+
+import {
+  aiReviewSectionDiffRpc,
+  type AiReviewDocument,
+  type FileStatus,
+  type LineComment,
+  type ReviewAnnotation,
+  type ReviewSection,
+  type SectionFileDiff,
+  type SectionGitTarget,
+} from "../../shared/ai-review";
+import { watchRpc } from "../../shared/changes";
+import type { diffRpc } from "../../shared/diff";
+import type { TextRange } from "../changed-text";
+import { pairingOf } from "../changed-words";
+import { DiffLine } from "../diff-line";
+import {
+  githubDiffPaletteOf,
+  monospace,
+  useStyles,
+  type GitHubDiffPalette,
+} from "../diff-styles";
+import type { FoundRange } from "../find";
+import { FontSizesContext } from "../fonts";
+import { createUniqueKeyId } from "../keyboard";
+import { lineKey, numberLines } from "../lines";
+import type { NumberedLine } from "../lines";
+import { rowKey, rowsOf, sides } from "../side-by-side";
+import { Subscribed } from "../subscribed";
+import { tintOf } from "../tints";
+import {
+  scrollElementToTopInContainer,
+  scrollToTop,
+  stopScrollAnchoring,
+  useFileViewed,
+} from "../web";
+import { useWindowFocus } from "../window-events";
+import {
+  AnnotationCard,
+  InlineLineCommentComposer,
+  LineCommentCard,
+  ScrollContainerIdContext,
+  ScrollContainerNodeContext,
+} from "./annotation-card";
+import {
+  compareGitHubDiffPath,
+  diffstatBlocksOf,
+  formatBranchRangeLabel,
+  inferFileStatus,
+  isAnnotationAwaitingReply,
+  isLineCommentAwaitingReply,
+  isLineInAnnotation,
+  lineAnchorKey,
+  matchAnnotationsToHunks,
+  parseManualGitTargetInput,
+  sourceBadgeLabel,
+  sectionSourceCacheKey,
+} from "./review-helpers";
+
+import { useSectionCommits } from "./review-queries";
+
+type Diff = RpcOutput<typeof diffRpc>;
+type Hunk = Diff["hunks"][number];
+
+const noRanges: readonly TextRange[] = [];
+const noFound: readonly FoundRange[] = [];
+
+export type DiffMode = "auto" | "split" | "inline";
+export type ExplanationPlacement = "beside" | "inline";
+
+interface CommentDraftAnchor {
+  path: string;
+  hunkIndex: number;
+  side: "new" | "old";
+  line: number;
+}
+
+export interface ScrollRequest {
+  key: string;
+  path: string;
+  nonce: number;
+  replyId?: string | undefined;
+}
+
+export interface SectionDiffViewProps {
+  workspaceDirectory: string;
+  review: AiReviewDocument;
+  section: ReviewSection;
+  gitOverride?: SectionGitTarget | undefined;
+  onChangeGitOverride: (next: SectionGitTarget | null) => void;
+  hideWhitespace: boolean;
+  diffMode: DiffMode;
+  explanationPlacement: ExplanationPlacement;
+  panelWidth: number;
+  selectedCommitHash: string | null;
+  commitHistory: boolean;
+  commitLimit: number;
+  onSelectCommitHash: (hash: string | null) => void;
+  selectedFile: string | null;
+  activeAnnotationId: string | null;
+  onSelectAnnotation: (annotationId: string | null) => void;
+  scrollRequest: ScrollRequest | null;
+  draftTextOf: (annotationId: string) => string;
+  commentDraftTextOf: (commentId: string) => string;
+  savingDraftIds: ReadonlySet<string>;
+  unreadAnnotationIds: ReadonlySet<string>;
+  newAgentReplyAnnotationIds: ReadonlySet<string>;
+  unreadCommentIds: ReadonlySet<string>;
+  newAgentReplyCommentIds: ReadonlySet<string>;
+  unreadDiffPaths: ReadonlySet<string>;
+  onFilesDiffUpdated: (sectionId: string, paths: readonly string[]) => void;
+  onClearFileUpdates: (sectionId: string, path: string) => void;
+  onClearAnnotationUnread: (annotationId: string) => void;
+  refreshToken: number;
+  sending: boolean;
+  onToggleResolved: (annotationId: string, resolved: boolean) => void;
+  onChangeDraftText: (annotationId: string, text: string) => void;
+  onSendImmediateReply: (annotationId: string) => Promise<void>;
+  onDeleteReply: (annotationId: string, replyId: string) => Promise<void>;
+  onAddLineComment: (
+    path: string,
+    side: "new" | "old",
+    line: number,
+    body: string,
+    sendNow: boolean,
+  ) => Promise<void>;
+  onEditLineComment: (commentId: string, body: string) => Promise<void>;
+  onDeleteLineComment: (commentId: string) => Promise<void>;
+  onSendLineCommentImmediate: (commentId: string) => Promise<void>;
+  onToggleLineCommentResolved: (commentId: string, resolved: boolean) => void;
+  onChangeCommentDraftText: (commentId: string, text: string) => void;
+  onSendLineCommentFollowUp: (commentId: string) => Promise<void>;
+  onDeleteLineCommentReply: (commentId: string, replyId: string) => Promise<void>;
+  theme: PluginTheme;
+}
+
+function lineNumberOnSide(line: NumberedLine, side: "new" | "old"): number | undefined {
+  return side === "old" ? line.oldNumber : line.newNumber;
+}
+
+function defaultSideAndLine(
+  line: NumberedLine,
+): { side: "new" | "old"; number: number } | undefined {
+  if (line.newNumber !== undefined) {
+    return { side: "new", number: line.newNumber };
+  }
+
+  if (line.oldNumber !== undefined) {
+    return { side: "old", number: line.oldNumber };
+  }
+
+  return undefined;
+}
+
+export function FileStatusBadge({
+  status,
+  palette,
+}: {
+  status: FileStatus;
+  palette: GitHubDiffPalette;
+}): ReactElement {
+  const label =
+    status === "added"
+      ? "新增文件"
+      : status === "deleted"
+        ? "删除文件"
+        : status === "renamed"
+          ? "重命名文件"
+          : "修改文件";
+  const color =
+    status === "added"
+      ? palette.addedText
+      : status === "deleted"
+        ? palette.removedText
+        : status === "renamed"
+          ? palette.renamedText
+          : palette.modifiedText;
+
+  return (
+    <View
+      accessibilityLabel={label}
+      style={{
+        width: 8,
+        height: 8,
+        borderRadius: 4,
+        backgroundColor: color,
+        flexShrink: 0,
+      }}
+    />
+  );
+}
+
+function DiffstatBar({
+  added,
+  removed,
+  palette,
+}: {
+  added: number;
+  removed: number;
+  palette: GitHubDiffPalette;
+}): ReactElement {
+  const blocks = diffstatBlocksOf(added, removed, 5);
+
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+      {blocks.map((block, idx) => (
+        <View
+          key={idx}
+          style={{
+            width: 7,
+            height: 7,
+            borderRadius: 1.5,
+            backgroundColor:
+              block === "added"
+                ? palette.addedText
+                : block === "removed"
+                  ? palette.removedText
+                  : palette.neutralBlock,
+          }}
+        />
+      ))}
+    </View>
+  );
+}
+
+function HunkBlock({
+  path,
+  hunk,
+  hunkIndex,
+  sideBySide,
+  showBeside,
+  rightRailWidth,
+  hunkAnnotations,
+  hunkComments,
+  byLine,
+  activeAnnotationId,
+  onSelectAnnotation,
+  draftTextOf,
+  commentDraftTextOf,
+  savingDraftIds,
+  unreadAnnotationIds,
+  newAgentReplyAnnotationIds,
+  unreadCommentIds,
+  newAgentReplyCommentIds,
+  onClearAnnotationUnread,
+  commenting,
+  onStartComment,
+  onCancelComment,
+  sending,
+  onToggleResolved,
+  onChangeDraftText,
+  onSendImmediateReply,
+  onDeleteReply,
+  onAddLineComment,
+  onEditLineComment,
+  onDeleteLineComment,
+  onSendLineCommentImmediate,
+  onToggleLineCommentResolved,
+  onChangeCommentDraftText,
+  onSendLineCommentFollowUp,
+  onDeleteLineCommentReply,
+  theme,
+}: {
+  path: string;
+  hunk: Hunk;
+  hunkIndex: number;
+  sideBySide: boolean;
+  showBeside: boolean;
+  rightRailWidth: number;
+  hunkAnnotations: readonly ReviewAnnotation[];
+  hunkComments: readonly LineComment[];
+  byLine: ReadonlyMap<
+    string,
+    { annotations: ReviewAnnotation[]; lineComments: LineComment[] }
+  >;
+  activeAnnotationId: string | null;
+  onSelectAnnotation: (id: string | null) => void;
+  draftTextOf: (annotationId: string) => string;
+  commentDraftTextOf: (commentId: string) => string;
+  savingDraftIds: ReadonlySet<string>;
+  unreadAnnotationIds: ReadonlySet<string>;
+  newAgentReplyAnnotationIds: ReadonlySet<string>;
+  unreadCommentIds: ReadonlySet<string>;
+  newAgentReplyCommentIds: ReadonlySet<string>;
+  onClearAnnotationUnread: (annotationId: string) => void;
+  commenting: CommentDraftAnchor | null;
+  onStartComment: (anchor: CommentDraftAnchor) => void;
+  onCancelComment: () => void;
+  sending: boolean;
+  onToggleResolved: (annotationId: string, resolved: boolean) => void;
+  onChangeDraftText: (annotationId: string, text: string) => void;
+  onSendImmediateReply: (annotationId: string) => Promise<void>;
+  onDeleteReply: (annotationId: string, replyId: string) => Promise<void>;
+  onAddLineComment: (
+    path: string,
+    side: "new" | "old",
+    line: number,
+    body: string,
+    sendNow: boolean,
+  ) => Promise<void>;
+  onEditLineComment: (commentId: string, body: string) => Promise<void>;
+  onDeleteLineComment: (commentId: string) => Promise<void>;
+  onSendLineCommentImmediate: (commentId: string) => Promise<void>;
+  onToggleLineCommentResolved: (commentId: string, resolved: boolean) => void;
+  onChangeCommentDraftText: (commentId: string, text: string) => void;
+  onSendLineCommentFollowUp: (commentId: string) => Promise<void>;
+  onDeleteLineCommentReply: (commentId: string, replyId: string) => Promise<void>;
+  theme: PluginTheme;
+}): ReactElement {
+  const diffStyles = useStyles(theme);
+  const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
+  const fonts = useContext(FontSizesContext);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+
+  const lines = useMemo(() => numberLines(hunk), [hunk]);
+  const pairing = useMemo(() => pairingOf(lines), [lines]);
+  const rows = useMemo(
+    () => (sideBySide ? rowsOf(lines, pairing.partners) : undefined),
+    [sideBySide, lines, pairing.partners],
+  );
+
+  const oldCount = useMemo(() => lines.filter((l) => l.kind !== "added").length, [lines]);
+  const newCount = useMemo(() => lines.filter((l) => l.kind !== "removed").length, [lines]);
+  const activeAnn = useMemo(
+    () => hunkAnnotations.find((ann) => ann.id === activeAnnotationId),
+    [hunkAnnotations, activeAnnotationId],
+  );
+
+  const styles = useMemo(
+    () =>
+      StyleSheet.create({
+        wrap: {
+          borderTopWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        hunkHeader: {
+          paddingHorizontal: 12,
+          paddingVertical: 4,
+          backgroundColor: gh.hunkBg,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        hunkHeaderText: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          color: gh.hunkText,
+        },
+        pairedBody: {
+          flexDirection: "row",
+          alignItems: "stretch",
+        },
+        codeColumn: {
+          flex: 1,
+          minWidth: 0,
+        },
+        railColumn: {
+          width: rightRailWidth,
+          borderLeftWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+          padding: 10,
+          gap: 10,
+        },
+        railEmptyText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+          fontStyle: "italic",
+        },
+        annotatedRow: {
+          borderLeftWidth: 2,
+          borderLeftColor: tintOf(processColor(theme.colors.accent), 0.55) ?? theme.colors.accent,
+        },
+        activeAnnotatedRow: {
+          borderLeftWidth: 3,
+          borderLeftColor: theme.colors.accent,
+          backgroundColor: tintOf(processColor(theme.colors.accent), 0.08) ?? "transparent",
+        },
+        inlineCardsWrap: {
+          paddingHorizontal: 16,
+          paddingVertical: 8,
+          gap: 8,
+          backgroundColor: theme.colors.surface0,
+          borderTopWidth: 1,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        composerPad: {
+          paddingHorizontal: 14,
+          paddingVertical: 6,
+          backgroundColor: theme.colors.surface0,
+        },
+      }),
+    [theme, gh, fonts, rightRailWidth],
+  );
+
+  function lineHighlightStyle(line: NumberedLine, preferredSide?: "new" | "old") {
+    const checkSide = (side: "new" | "old") => {
+      const num = lineNumberOnSide(line, side);
+
+      if (num === undefined) {
+        return { covered: false, active: false };
+      }
+
+      const active = activeAnn !== undefined && isLineInAnnotation(activeAnn, side, num);
+      const covered = hunkAnnotations.some((ann) => isLineInAnnotation(ann, side, num));
+
+      return { covered, active };
+    };
+
+    const result =
+      preferredSide !== undefined
+        ? checkSide(preferredSide)
+        : (() => {
+            const n = checkSide("new");
+            const o = checkSide("old");
+
+            return { covered: n.covered || o.covered, active: n.active || o.active };
+          })();
+
+    if (result.active) {
+      return styles.activeAnnotatedRow;
+    }
+
+    if (result.covered) {
+      return styles.annotatedRow;
+    }
+
+    return undefined;
+  }
+
+  function renderAnnotationCards(
+    annotations: readonly ReviewAnnotation[],
+    comments: readonly LineComment[],
+  ): ReactElement[] {
+    return [
+      ...annotations.map((ann) => (
+        <AnnotationCard
+          key={ann.id}
+          annotation={ann}
+          highlighted={ann.id === activeAnnotationId}
+          hasUnreadUpdate={unreadAnnotationIds.has(ann.id)}
+          hasNewAgentReply={newAgentReplyAnnotationIds.has(ann.id)}
+          awaitingReply={isAnnotationAwaitingReply(ann)}
+          draftText={draftTextOf(ann.id)}
+          savingDraft={savingDraftIds.has(ann.id)}
+          sending={sending}
+          onSelect={() => {
+            onClearAnnotationUnread(ann.id);
+            onSelectAnnotation(ann.id);
+          }}
+          onMarkRead={() => {
+            onClearAnnotationUnread(ann.id);
+          }}
+          onToggleResolved={(resolved) => {
+            onClearAnnotationUnread(ann.id);
+            onToggleResolved(ann.id, resolved);
+          }}
+          onChangeDraftText={(text) => {
+            onChangeDraftText(ann.id, text);
+          }}
+          onSendImmediateReply={() => onSendImmediateReply(ann.id)}
+          onDeleteReply={(replyId) => onDeleteReply(ann.id, replyId)}
+          theme={theme}
+        />
+      )),
+      ...comments.map((cmt) => (
+        <LineCommentCard
+          key={cmt.id}
+          comment={cmt}
+          hasUnreadUpdate={unreadCommentIds.has(cmt.id)}
+          hasNewAgentReply={newAgentReplyCommentIds.has(cmt.id)}
+          awaitingReply={isLineCommentAwaitingReply(cmt)}
+          draftText={commentDraftTextOf(cmt.id)}
+          savingDraft={savingDraftIds.has(`cmt:${cmt.id}`)}
+          sending={sending}
+          onToggleResolved={(resolved) => {
+            onToggleLineCommentResolved(cmt.id, resolved);
+          }}
+          onChangeDraftText={(text) => {
+            onChangeCommentDraftText(cmt.id, text);
+          }}
+          onSendFollowUpReply={() => onSendLineCommentFollowUp(cmt.id)}
+          onDeleteReply={(replyId) => onDeleteLineCommentReply(cmt.id, replyId)}
+          onEdit={(body) => onEditLineComment(cmt.id, body)}
+          onDelete={() => onDeleteLineComment(cmt.id)}
+          onSendImmediate={() => onSendLineCommentImmediate(cmt.id)}
+          theme={theme}
+        />
+      )),
+    ];
+  }
+
+  function renderComposerIfAt(side: "new" | "old", lineNumber: number | undefined): ReactElement | null {
+    if (
+      commenting === null ||
+      lineNumber === undefined ||
+      commenting.path !== path ||
+      commenting.hunkIndex !== hunkIndex ||
+      commenting.side !== side ||
+      commenting.line !== lineNumber
+    ) {
+      return null;
+    }
+
+    return (
+      <View style={styles.composerPad}>
+        <InlineLineCommentComposer
+          path={path}
+          side={side}
+          line={lineNumber}
+          sending={sending}
+          onSaveDraft={async (body) => {
+            await onAddLineComment(path, side, lineNumber, body, false);
+            onCancelComment();
+          }}
+          onSendImmediate={async (body) => {
+            await onAddLineComment(path, side, lineNumber, body, true);
+            onCancelComment();
+          }}
+          onCancel={onCancelComment}
+          theme={theme}
+        />
+      </View>
+    );
+  }
+
+  const codeElements =
+    rows !== undefined
+      ? rows.flatMap((row) => {
+          const rKey = rowKey(row);
+          const oldLine = row.old?.line;
+          const newLine = row.new?.line;
+          const inlineCards: ReactElement[] = [];
+
+          if (!showBeside) {
+            const oldBucket =
+              oldLine?.oldNumber !== undefined
+                ? byLine.get(lineAnchorKey("old", oldLine.oldNumber))
+                : undefined;
+            const newBucket =
+              newLine?.newNumber !== undefined
+                ? byLine.get(lineAnchorKey("new", newLine.newNumber))
+                : undefined;
+            const seenAnn = new Set<string>();
+            const seenCmt = new Set<string>();
+            const anns: ReviewAnnotation[] = [];
+            const cmts: LineComment[] = [];
+
+            for (const bucket of [newBucket, oldBucket]) {
+              for (const ann of bucket?.annotations ?? []) {
+                if (!seenAnn.has(ann.id)) {
+                  seenAnn.add(ann.id);
+                  anns.push(ann);
+                }
+              }
+
+              for (const cmt of bucket?.lineComments ?? []) {
+                if (!seenCmt.has(cmt.id)) {
+                  seenCmt.add(cmt.id);
+                  cmts.push(cmt);
+                }
+              }
+            }
+
+            if (anns.length > 0 || cmts.length > 0) {
+              inlineCards.push(
+                <View key={`${rKey}:cards`} style={styles.inlineCardsWrap}>
+                  {renderAnnotationCards(anns, cmts)}
+                </View>,
+              );
+            }
+          }
+
+          const composerNode =
+            renderComposerIfAt("new", newLine?.newNumber) ??
+            renderComposerIfAt("old", oldLine?.oldNumber);
+
+          return [
+            <View key={rKey} style={diffStyles.line}>
+              {sides.map((side) => {
+                const shown = row[side];
+                const num = shown === undefined ? undefined : lineNumberOnSide(shown.line, side);
+                const cellHoverKey = `${rKey}:${side}`;
+                const canComment = num !== undefined;
+
+                return (
+                  <View
+                    key={side}
+                    style={[
+                      diffStyles.half,
+                      diffStyles[side],
+                      shown !== undefined ? lineHighlightStyle(shown.line, side) : undefined,
+                    ]}
+                  >
+                    {shown === undefined ? (
+                      <View style={diffStyles.filler} />
+                    ) : (
+                      <DiffLine
+                        id={`air:${path}:${String(hunkIndex)}:${side}:${String(shown.index)}`}
+                        line={shown.line}
+                        selected={false}
+                        side={side}
+                        selectable
+                        changes={pairing.changes[shown.index] ?? noRanges}
+                        found={noFound}
+                        pointer={{
+                          onPointerEnter: () => {
+                            setHoveredKey(cellHoverKey);
+                          },
+                          onPointerLeave: () => {
+                            setHoveredKey((curr) => (curr === cellHoverKey ? null : curr));
+                          },
+                        }}
+                        onComment={
+                          canComment && hoveredKey === cellHoverKey
+                            ? () => {
+                                onStartComment({ path, hunkIndex, side, line: num });
+                              }
+                            : undefined
+                        }
+                        styles={diffStyles}
+                        githubStyle
+                      />
+                    )}
+                  </View>
+                );
+              })}
+            </View>,
+            ...(composerNode !== null ? [<View key={`${rKey}:cmp`}>{composerNode}</View>] : []),
+            ...inlineCards,
+          ];
+        })
+      : lines.flatMap((line, idx) => {
+          const lKey = lineKey(line);
+          const anchor = defaultSideAndLine(line);
+          const cellHoverKey = `${lKey}:inline`;
+          const inlineCards: ReactElement[] = [];
+
+          if (!showBeside) {
+            const seenAnn = new Set<string>();
+            const seenCmt = new Set<string>();
+            const anns: ReviewAnnotation[] = [];
+            const cmts: LineComment[] = [];
+
+            const lookups: (readonly ["new" | "old", number])[] = [];
+
+            if (line.newNumber !== undefined) {
+              lookups.push(["new", line.newNumber]);
+            }
+
+            if (line.oldNumber !== undefined) {
+              lookups.push(["old", line.oldNumber]);
+            }
+
+            for (const [s, n] of lookups) {
+              const bucket = byLine.get(lineAnchorKey(s, n));
+
+              for (const ann of bucket?.annotations ?? []) {
+                if (!seenAnn.has(ann.id)) {
+                  seenAnn.add(ann.id);
+                  anns.push(ann);
+                }
+              }
+
+              for (const cmt of bucket?.lineComments ?? []) {
+                if (!seenCmt.has(cmt.id)) {
+                  seenCmt.add(cmt.id);
+                  cmts.push(cmt);
+                }
+              }
+            }
+
+            if (anns.length > 0 || cmts.length > 0) {
+              inlineCards.push(
+                <View key={`${lKey}:cards`} style={styles.inlineCardsWrap}>
+                  {renderAnnotationCards(anns, cmts)}
+                </View>,
+              );
+            }
+          }
+
+          const composerNode =
+            renderComposerIfAt("new", line.newNumber) ?? renderComposerIfAt("old", line.oldNumber);
+
+          return [
+            <View key={lKey} style={lineHighlightStyle(line)}>
+              <DiffLine
+                id={`air:${path}:${String(hunkIndex)}:i:${String(idx)}`}
+                line={line}
+                selected={false}
+                side={undefined}
+                selectable
+                changes={pairing.changes[idx] ?? noRanges}
+                found={noFound}
+                pointer={{
+                  onPointerEnter: () => {
+                    setHoveredKey(cellHoverKey);
+                  },
+                  onPointerLeave: () => {
+                    setHoveredKey((curr) => (curr === cellHoverKey ? null : curr));
+                  },
+                }}
+                onComment={
+                  anchor !== undefined && hoveredKey === cellHoverKey
+                    ? () => {
+                        onStartComment({
+                          path,
+                          hunkIndex,
+                          side: anchor.side,
+                          line: anchor.number,
+                        });
+                      }
+                    : undefined
+                }
+                styles={diffStyles}
+                githubStyle
+              />
+            </View>,
+            ...(composerNode !== null ? [<View key={`${lKey}:cmp`}>{composerNode}</View>] : []),
+            ...inlineCards,
+          ];
+        });
+
+  const hasRightItems = hunkAnnotations.length > 0 || hunkComments.length > 0;
+
+  return (
+    <View style={styles.wrap}>
+      <View style={styles.hunkHeader}>
+        <Text style={styles.hunkHeaderText}>
+          @@ -{String(hunk.oldStart)},{String(oldCount)} +{String(hunk.newStart)},{String(newCount)}{" "}
+          @@
+        </Text>
+      </View>
+      {showBeside ? (
+        <View style={styles.pairedBody}>
+          <View style={styles.codeColumn}>{codeElements}</View>
+          <View style={styles.railColumn}>
+            {hasRightItems ? (
+              renderAnnotationCards(hunkAnnotations, hunkComments)
+            ) : (
+              <Text style={styles.railEmptyText}>
+                暂无 AI 解释（悬停代码行左侧可点气泡添加意见）
+              </Text>
+            )}
+          </View>
+        </View>
+      ) : (
+        <View style={styles.codeColumn}>{codeElements}</View>
+      )}
+    </View>
+  );
+}
+
+export function SectionAutoRefresh({
+  directory,
+  onChanged,
+}: {
+  directory: string;
+  onChanged: () => void;
+}): ReactElement {
+  const lastVersion = useRef<string | null>(null);
+  const onChangedRef = useRef(onChanged);
+
+  onChangedRef.current = onChanged;
+
+  useEffect(() => {
+    lastVersion.current = null;
+  }, [directory]);
+
+  return (
+    <Subscribed
+      contract={watchRpc}
+      input={{ directory }}
+      onEvent={(event) => {
+        const snapshot = `${event.version}\0${event.commits}`;
+
+        if (lastVersion.current === null) {
+          lastVersion.current = snapshot;
+
+          return;
+        }
+
+        if (lastVersion.current !== snapshot) {
+          lastVersion.current = snapshot;
+          onChangedRef.current();
+        }
+      }}
+    />
+  );
+}
+
+function FileCard({
+  file,
+  annotations,
+  lineComments,
+  onlyMatchedAnnotations = false,
+  sideBySide,
+  showBeside,
+  rightRailWidth,
+  activeAnnotationId,
+  onSelectAnnotation,
+  draftTextOf,
+  commentDraftTextOf,
+  savingDraftIds,
+  unreadAnnotationIds,
+  newAgentReplyAnnotationIds,
+  unreadCommentIds,
+  newAgentReplyCommentIds,
+  hasDiffUpdate,
+  hasAnyUnread,
+  defaultCollapsed = false,
+  forceExpanded = false,
+  expandForTarget,
+  onExpandLargeFile,
+  onFileViewed,
+  onClearAnnotationUnread,
+  onLayoutFile,
+  onLayoutAnchor,
+  commenting,
+  onStartComment,
+  onCancelComment,
+  sending,
+  onToggleResolved,
+  onChangeDraftText,
+  onSendImmediateReply,
+  onDeleteReply,
+  onAddLineComment,
+  onEditLineComment,
+  onDeleteLineComment,
+  onSendLineCommentImmediate,
+  onToggleLineCommentResolved,
+  onChangeCommentDraftText,
+  onSendLineCommentFollowUp,
+  onDeleteLineCommentReply,
+  theme,
+}: {
+  file: SectionFileDiff;
+  annotations: readonly ReviewAnnotation[];
+  lineComments: readonly LineComment[];
+  onlyMatchedAnnotations?: boolean | undefined;
+  sideBySide: boolean;
+  showBeside: boolean;
+  rightRailWidth: number;
+  activeAnnotationId: string | null;
+  onSelectAnnotation: (id: string | null) => void;
+  draftTextOf: (annotationId: string) => string;
+  commentDraftTextOf: (commentId: string) => string;
+  savingDraftIds: ReadonlySet<string>;
+  unreadAnnotationIds: ReadonlySet<string>;
+  newAgentReplyAnnotationIds: ReadonlySet<string>;
+  unreadCommentIds: ReadonlySet<string>;
+  newAgentReplyCommentIds: ReadonlySet<string>;
+  hasDiffUpdate: boolean;
+  hasAnyUnread: boolean;
+  defaultCollapsed?: boolean | undefined;
+  forceExpanded?: boolean | undefined;
+  expandForTarget: boolean;
+  onExpandLargeFile: (path: string) => void;
+  onFileViewed: () => void;
+  onClearAnnotationUnread: (annotationId: string) => void;
+  onLayoutFile: (path: string, y: number) => void;
+  onLayoutAnchor: (anchorKey: string, path: string, yInFile: number) => void;
+  commenting: CommentDraftAnchor | null;
+  onStartComment: (anchor: CommentDraftAnchor) => void;
+  onCancelComment: () => void;
+  sending: boolean;
+  onToggleResolved: (annotationId: string, resolved: boolean) => void;
+  onChangeDraftText: (annotationId: string, text: string) => void;
+  onSendImmediateReply: (annotationId: string) => Promise<void>;
+  onDeleteReply: (annotationId: string, replyId: string) => Promise<void>;
+  onAddLineComment: (
+    path: string,
+    side: "new" | "old",
+    line: number,
+    body: string,
+    sendNow: boolean,
+  ) => Promise<void>;
+  onEditLineComment: (commentId: string, body: string) => Promise<void>;
+  onDeleteLineComment: (commentId: string) => Promise<void>;
+  onSendLineCommentImmediate: (commentId: string) => Promise<void>;
+  onToggleLineCommentResolved: (commentId: string, resolved: boolean) => void;
+  onChangeCommentDraftText: (commentId: string, text: string) => void;
+  onSendLineCommentFollowUp: (commentId: string) => Promise<void>;
+  onDeleteLineCommentReply: (commentId: string, replyId: string) => Promise<void>;
+  theme: PluginTheme;
+}): ReactElement {
+  const fonts = useContext(FontSizesContext);
+  const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
+  const scrollContainerId = useContext(ScrollContainerIdContext);
+  const scrollContainerNode = useContext(ScrollContainerNodeContext);
+  const [fileNode, setFileNode] = useState<unknown>(null);
+  const [bottomNode, setBottomNode] = useState<unknown>(null);
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const fileStatus = useMemo(() => inferFileStatus(file), [file]);
+
+  useFileViewed(
+    fileNode,
+    bottomNode,
+    scrollContainerNode,
+    scrollContainerId,
+    !collapsed && hasAnyUnread,
+    onFileViewed,
+    700,
+  );
+
+  const isError = "error" in file;
+  const serverCollapsedKind = !isError ? file.collapsed : undefined;
+
+  useEffect(() => {
+    if (expandForTarget || forceExpanded) {
+      setCollapsed(false);
+    }
+
+    if (expandForTarget && serverCollapsedKind !== undefined) {
+      onExpandLargeFile(file.path);
+    }
+  }, [expandForTarget, forceExpanded, serverCollapsedKind, onExpandLargeFile, file.path]);
+  const layout = useMemo(
+    () =>
+      isError
+        ? matchAnnotationsToHunks(annotations, lineComments, [])
+        : matchAnnotationsToHunks(annotations, lineComments, file.hunks),
+    [isError, file, annotations, lineComments],
+  );
+
+  const matchedAnnotations = useMemo(() => {
+    const list: ReviewAnnotation[] = [];
+
+    for (const bucket of layout.byHunk.values()) {
+      for (const ann of bucket.annotations) {
+        list.push(ann);
+      }
+    }
+
+    return list;
+  }, [layout.byHunk]);
+
+  const matchedComments = useMemo(() => {
+    const list: LineComment[] = [];
+
+    for (const bucket of layout.byHunk.values()) {
+      for (const cmt of bucket.lineComments) {
+        list.push(cmt);
+      }
+    }
+
+    return list;
+  }, [layout.byHunk]);
+
+  const visibleAnnotations = onlyMatchedAnnotations ? matchedAnnotations : annotations;
+  const visibleComments = onlyMatchedAnnotations ? matchedComments : lineComments;
+  const fileAwaitingReply = useMemo(
+    () =>
+      visibleAnnotations.some((ann) => isAnnotationAwaitingReply(ann)) ||
+      visibleComments.some((cmt) => isLineCommentAwaitingReply(cmt)),
+    [visibleAnnotations, visibleComments],
+  );
+  const effectiveShowBeside = onlyMatchedAnnotations
+    ? showBeside && (matchedAnnotations.length > 0 || matchedComments.length > 0)
+    : showBeside;
+
+  const styles = useMemo(
+    () =>
+      StyleSheet.create({
+        card: {
+          marginBottom: 14,
+          borderWidth: 1,
+          borderRadius: 8,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        header: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderTopLeftRadius: 7,
+          borderTopRightRadius: 7,
+          borderBottomLeftRadius: collapsed ? 7 : 0,
+          borderBottomRightRadius: collapsed ? 7 : 0,
+          backgroundColor: theme.colors.surface1,
+        },
+        pathText: {
+          fontFamily: monospace,
+          fontSize: fonts.text,
+          fontWeight: "600",
+          color: theme.colors.foreground,
+          flexShrink: 1,
+        },
+        spacer: { flex: 1 },
+        statRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          flexShrink: 0,
+        },
+        statAdded: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: gh.addedText,
+        },
+        statRemoved: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: gh.removedText,
+        },
+        annPill: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+          borderRadius: 10,
+          backgroundColor: tintOf(processColor(theme.colors.accent), 0.14) ?? theme.colors.surface0,
+        },
+        annPillText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.accent,
+        },
+        diffUpdatedPill: {
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+          borderRadius: 10,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusSuccess), 0.18) ?? theme.colors.surface0,
+        },
+        diffUpdatedText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.statusSuccess,
+        },
+        awaitingPill: {
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+          borderRadius: 10,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusWarning), 0.2) ?? theme.colors.surface0,
+        },
+        awaitingPillText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.statusWarning,
+        },
+        fileNotesWrap: {
+          padding: 10,
+          gap: 8,
+          borderTopWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        unmatchedLabel: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.foregroundMuted,
+          marginBottom: 2,
+        },
+        notice: {
+          padding: 12,
+          borderTopWidth: 1,
+          borderColor: theme.colors.border,
+          fontSize: fonts.text,
+          color: theme.colors.foregroundMuted,
+        },
+        collapsedNoticeRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 8,
+          padding: 12,
+          borderTopWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        collapsedNoticeText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+          flexShrink: 1,
+        },
+        expandLargeBtn: {
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: tintOf(processColor(theme.colors.accent), 0.45) ?? theme.colors.border,
+          backgroundColor: tintOf(processColor(theme.colors.accent), 0.1) ?? theme.colors.surface1,
+        },
+        expandLargeBtnText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.accent,
+        },
+        errorText: {
+          padding: 12,
+          borderTopWidth: 1,
+          borderColor: theme.colors.border,
+          fontSize: fonts.text,
+          color: theme.colors.statusDanger,
+        },
+      }),
+    [theme, gh, fonts, collapsed],
+  );
+
+  return (
+    <View
+      ref={setFileNode}
+      style={styles.card}
+      onLayout={({ nativeEvent: { layout: box } }) => {
+        onLayoutFile(file.path, box.y);
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        style={styles.header}
+        onPress={() => {
+          if (!collapsed && hasAnyUnread) {
+            onFileViewed();
+          }
+
+          setCollapsed((now) => !now);
+        }}
+      >
+        <Icon
+          name={collapsed ? "ChevronRight" : "ChevronDown"}
+          size={15}
+          color={theme.colors.foregroundMuted}
+        />
+        <FileStatusBadge status={fileStatus} palette={gh} />
+        <Text style={styles.pathText} numberOfLines={1}>
+          {!isError && file.renamedFrom !== undefined
+            ? `${file.renamedFrom} → ${file.path}`
+            : file.path}
+        </Text>
+        <View style={styles.spacer} />
+        {hasDiffUpdate ? (
+          <Pressable
+            accessibilityRole="button"
+            style={styles.diffUpdatedPill}
+            onPress={onFileViewed}
+          >
+            <Text style={styles.diffUpdatedText}>代码已更新 · 点击确认</Text>
+          </Pressable>
+        ) : null}
+        {fileAwaitingReply ? (
+          <View style={styles.awaitingPill}>
+            <Text style={styles.awaitingPillText}>待回复</Text>
+          </View>
+        ) : null}
+        {!isError ? (
+          <View style={styles.statRow}>
+            {file.added > 0 ? <Text style={styles.statAdded}>+{String(file.added)}</Text> : null}
+            {file.removed > 0 ? (
+              <Text style={styles.statRemoved}>-{String(file.removed)}</Text>
+            ) : null}
+            <DiffstatBar added={file.added} removed={file.removed} palette={gh} />
+          </View>
+        ) : null}
+        {visibleAnnotations.length > 0 ? (
+          <View style={styles.annPill}>
+            <Icon name="MessageSquare" size={11} color={theme.colors.accent} />
+            <Text style={styles.annPillText}>{String(visibleAnnotations.length)} 解释</Text>
+          </View>
+        ) : null}
+      </Pressable>
+
+      {collapsed ? null : (
+        <>
+          {!onlyMatchedAnnotations && layout.fileLevel.length > 0 ? (
+            <View
+              style={styles.fileNotesWrap}
+              onLayout={({ nativeEvent: { layout: box } }) => {
+                for (const ann of layout.fileLevel) {
+                  onLayoutAnchor(`ann:${ann.id}`, file.path, box.y);
+                }
+              }}
+            >
+              {layout.fileLevel.map((ann) => (
+                <AnnotationCard
+                  key={ann.id}
+                  annotation={ann}
+                  highlighted={ann.id === activeAnnotationId}
+                  hasUnreadUpdate={unreadAnnotationIds.has(ann.id)}
+                  hasNewAgentReply={newAgentReplyAnnotationIds.has(ann.id)}
+                  awaitingReply={isAnnotationAwaitingReply(ann)}
+                  draftText={draftTextOf(ann.id)}
+                  savingDraft={savingDraftIds.has(ann.id)}
+                  sending={sending}
+                  onSelect={() => {
+                    onClearAnnotationUnread(ann.id);
+                    onSelectAnnotation(ann.id);
+                  }}
+                  onMarkRead={() => {
+                    onClearAnnotationUnread(ann.id);
+                  }}
+                  onToggleResolved={(resolved) => {
+                    onClearAnnotationUnread(ann.id);
+                    onToggleResolved(ann.id, resolved);
+                  }}
+                  onChangeDraftText={(text) => {
+                    onChangeDraftText(ann.id, text);
+                  }}
+                  onSendImmediateReply={() => onSendImmediateReply(ann.id)}
+                  onDeleteReply={(replyId) => onDeleteReply(ann.id, replyId)}
+                  theme={theme}
+                />
+              ))}
+            </View>
+          ) : null}
+
+          {isError ? (
+            <Text style={styles.errorText}>读取 Diff 失败: {file.error}</Text>
+          ) : file.collapsed !== undefined ? (
+            <View style={styles.collapsedNoticeRow}>
+              <Text style={styles.collapsedNoticeText}>
+                {file.collapsed === "generated"
+                  ? `生成文件 / 锁文件（+${String(file.added)} -${String(file.removed)}），已默认折叠以节省主机内存`
+                  : `单文件改动较大（+${String(file.added)} -${String(file.removed)} 行），已默认折叠以节省主机内存`}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.expandLargeBtn}
+                onPress={() => {
+                  onExpandLargeFile(file.path);
+                }}
+              >
+                <Text style={styles.expandLargeBtnText}>展开完整 Diff</Text>
+              </Pressable>
+            </View>
+          ) : file.hunks.length === 0 ? (
+            <Text style={styles.notice}>
+              {file.kind === "whitespace"
+                ? "仅空格/缩进改动（已按 ?w=1 忽略）"
+                : file.kind === "binary"
+                  ? "二进制文件改动"
+                  : file.kind === "renamed"
+                    ? "仅文件重命名（内容无变化）"
+                    : file.kind === "mode"
+                      ? `文件权限变更 (${file.mode?.old ?? ""} → ${file.mode?.new ?? ""})`
+                      : "该文件当前无文本行改动"}
+            </Text>
+          ) : (
+            file.hunks.map((hunk, hunkIndex) => {
+              const bucket = layout.byHunk.get(hunkIndex);
+
+              return (
+                <View
+                  key={`${file.path}:hunk:${String(hunk.oldStart)}:${String(hunk.newStart)}:${String(hunkIndex)}`}
+                  onLayout={({ nativeEvent: { layout: box } }) => {
+                    for (const ann of bucket?.annotations ?? []) {
+                      onLayoutAnchor(`ann:${ann.id}`, file.path, box.y);
+                    }
+
+                    for (const cmt of bucket?.lineComments ?? []) {
+                      onLayoutAnchor(`cmt:${cmt.id}`, file.path, box.y);
+                    }
+                  }}
+                >
+                  <HunkBlock
+                    path={file.path}
+                    hunk={hunk}
+                    hunkIndex={hunkIndex}
+                    sideBySide={sideBySide}
+                    showBeside={effectiveShowBeside}
+                    rightRailWidth={rightRailWidth}
+                    hunkAnnotations={bucket?.annotations ?? []}
+                    hunkComments={bucket?.lineComments ?? []}
+                    byLine={layout.byLine}
+                    activeAnnotationId={activeAnnotationId}
+                    onSelectAnnotation={onSelectAnnotation}
+                    draftTextOf={draftTextOf}
+                    commentDraftTextOf={commentDraftTextOf}
+                    savingDraftIds={savingDraftIds}
+                    unreadAnnotationIds={unreadAnnotationIds}
+                    newAgentReplyAnnotationIds={newAgentReplyAnnotationIds}
+                    unreadCommentIds={unreadCommentIds}
+                    newAgentReplyCommentIds={newAgentReplyCommentIds}
+                    onClearAnnotationUnread={onClearAnnotationUnread}
+                    commenting={commenting}
+                    onStartComment={onStartComment}
+                    onCancelComment={onCancelComment}
+                    sending={sending}
+                    onToggleResolved={onToggleResolved}
+                    onChangeDraftText={onChangeDraftText}
+                    onSendImmediateReply={onSendImmediateReply}
+                    onDeleteReply={onDeleteReply}
+                    onAddLineComment={onAddLineComment}
+                    onEditLineComment={onEditLineComment}
+                    onDeleteLineComment={onDeleteLineComment}
+                    onSendLineCommentImmediate={onSendLineCommentImmediate}
+                    onToggleLineCommentResolved={onToggleLineCommentResolved}
+                    onChangeCommentDraftText={onChangeCommentDraftText}
+                    onSendLineCommentFollowUp={onSendLineCommentFollowUp}
+                    onDeleteLineCommentReply={onDeleteLineCommentReply}
+                    theme={theme}
+                  />
+                </View>
+              );
+            })
+          )}
+
+          {!onlyMatchedAnnotations &&
+          (layout.unmatchedAnnotations.length > 0 || layout.unmatchedComments.length > 0) ? (
+            <View
+              style={styles.fileNotesWrap}
+              onLayout={({ nativeEvent: { layout: box } }) => {
+                for (const ann of layout.unmatchedAnnotations) {
+                  onLayoutAnchor(`ann:${ann.id}`, file.path, box.y);
+                }
+
+                for (const cmt of layout.unmatchedComments) {
+                  onLayoutAnchor(`cmt:${cmt.id}`, file.path, box.y);
+                }
+              }}
+            >
+              <Text style={styles.unmatchedLabel}>关联到非改动上下文行的解释 / 意见</Text>
+              {layout.unmatchedAnnotations.map((ann) => (
+                <AnnotationCard
+                  key={ann.id}
+                  annotation={ann}
+                  highlighted={ann.id === activeAnnotationId}
+                  hasUnreadUpdate={unreadAnnotationIds.has(ann.id)}
+                  hasNewAgentReply={newAgentReplyAnnotationIds.has(ann.id)}
+                  awaitingReply={isAnnotationAwaitingReply(ann)}
+                  draftText={draftTextOf(ann.id)}
+                  savingDraft={savingDraftIds.has(ann.id)}
+                  sending={sending}
+                  onSelect={() => {
+                    onClearAnnotationUnread(ann.id);
+                    onSelectAnnotation(ann.id);
+                  }}
+                  onMarkRead={() => {
+                    onClearAnnotationUnread(ann.id);
+                  }}
+                  onToggleResolved={(resolved) => {
+                    onClearAnnotationUnread(ann.id);
+                    onToggleResolved(ann.id, resolved);
+                  }}
+                  onChangeDraftText={(text) => {
+                    onChangeDraftText(ann.id, text);
+                  }}
+                  onSendImmediateReply={() => onSendImmediateReply(ann.id)}
+                  onDeleteReply={(replyId) => onDeleteReply(ann.id, replyId)}
+                  theme={theme}
+                />
+              ))}
+              {layout.unmatchedComments.map((cmt) => (
+                <LineCommentCard
+                  key={cmt.id}
+                  comment={cmt}
+                  hasUnreadUpdate={unreadCommentIds.has(cmt.id)}
+                  hasNewAgentReply={newAgentReplyCommentIds.has(cmt.id)}
+                  awaitingReply={isLineCommentAwaitingReply(cmt)}
+                  draftText={commentDraftTextOf(cmt.id)}
+                  savingDraft={savingDraftIds.has(`cmt:${cmt.id}`)}
+                  sending={sending}
+                  onToggleResolved={(resolved) => {
+                    onToggleLineCommentResolved(cmt.id, resolved);
+                  }}
+                  onChangeDraftText={(text) => {
+                    onChangeCommentDraftText(cmt.id, text);
+                  }}
+                  onSendFollowUpReply={() => onSendLineCommentFollowUp(cmt.id)}
+                  onDeleteReply={(replyId) => onDeleteLineCommentReply(cmt.id, replyId)}
+                  onEdit={(body) => onEditLineComment(cmt.id, body)}
+                  onDelete={() => onDeleteLineComment(cmt.id)}
+                  onSendImmediate={() => onSendLineCommentImmediate(cmt.id)}
+                  theme={theme}
+                />
+              ))}
+            </View>
+          ) : null}
+          <View ref={setBottomNode} style={{ height: 1 }} />
+        </>
+      )}
+    </View>
+  );
+}
+
+export function SectionDiffView({
+  workspaceDirectory,
+  review,
+  section,
+  gitOverride,
+  onChangeGitOverride,
+  hideWhitespace,
+  diffMode,
+  explanationPlacement,
+  panelWidth,
+  selectedCommitHash,
+  commitHistory,
+  commitLimit,
+  onSelectCommitHash: setSelectedCommitHash,
+  selectedFile,
+  activeAnnotationId,
+  onSelectAnnotation,
+  scrollRequest,
+  draftTextOf,
+  commentDraftTextOf,
+  savingDraftIds,
+  unreadAnnotationIds,
+  newAgentReplyAnnotationIds,
+  unreadCommentIds,
+  newAgentReplyCommentIds,
+  unreadDiffPaths,
+  onFilesDiffUpdated,
+  onClearFileUpdates,
+  onClearAnnotationUnread,
+  refreshToken,
+  sending,
+  onToggleResolved,
+  onChangeDraftText,
+  onSendImmediateReply,
+  onDeleteReply,
+  onAddLineComment,
+  onEditLineComment,
+  onDeleteLineComment,
+  onSendLineCommentImmediate,
+  onToggleLineCommentResolved,
+  onChangeCommentDraftText,
+  onSendLineCommentFollowUp,
+  onDeleteLineCommentReply,
+  theme,
+}: SectionDiffViewProps): ReactElement {
+  const fonts = useContext(FontSizesContext);
+  const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
+  const [mainScrollId] = useState(() => createUniqueKeyId("cr-scroll"));
+  const [scrollContainerNode, setScrollContainerNode] = useState<unknown>(null);
+  const readSectionDiff = useRpc(aiReviewSectionDiffRpc);
+  const [expandedLargePaths, setExpandedLargePaths] = useState<readonly string[]>([]);
+  const [expandAllQuietFiles, setExpandAllQuietFiles] = useState(false);
+  const [editingGitBinding, setEditingGitBinding] = useState(false);
+  const [gitBindingDraft, setGitBindingDraft] = useState("");
+  const [commenting, setCommenting] = useState<CommentDraftAnchor | null>(null);
+  const [pendingScroll, setPendingScroll] = useState<ScrollRequest | null>(null);
+
+  const mainScrollRef = useRef<NativeScrollView>(null);
+  const setMainScrollRef = useCallback((node: NativeScrollView | null) => {
+    mainScrollRef.current = node;
+    setScrollContainerNode(node);
+  }, []);
+  const fileOffsetsRef = useRef(new Map<string, number>());
+  const anchorOffsetsRef = useRef(new Map<string, { path: string; yInFile: number }>());
+  const fileVersionsBySectionRef = useRef(new Map<string, Map<string, string>>());
+  const prevViewedSingleFileRef = useRef<{ sectionId: string; path: string } | null>(null);
+  const clearFileUpdatesRef = useRef(onClearFileUpdates);
+
+  clearFileUpdatesRef.current = onClearFileUpdates;
+
+  const handleExpandLargeFile = useCallback((path: string) => {
+    setExpandedLargePaths((curr) => (curr.includes(path) ? curr : [...curr, path]));
+  }, []);
+
+  // Reset per-section transient state and drop stale layout offset caches when switching sections.
+  useEffect(() => {
+    setExpandedLargePaths([]);
+    setExpandAllQuietFiles(false);
+    setEditingGitBinding(false);
+    setCommenting(null);
+    setPendingScroll(null);
+    fileOffsetsRef.current.clear();
+    anchorOffsetsRef.current.clear();
+  }, [review.id, section.id]);
+
+  useEffect(() => {
+    fileVersionsBySectionRef.current.clear();
+  }, [review.id, hideWhitespace]);
+
+  // Clear file updates when leaving a single-file view. Reply rows track visibility separately.
+  useEffect(() => {
+    const prev = prevViewedSingleFileRef.current;
+
+    if (prev !== null && (prev.sectionId !== section.id || prev.path !== selectedFile)) {
+      onClearFileUpdates(prev.sectionId, prev.path);
+    }
+
+    prevViewedSingleFileRef.current =
+      selectedFile !== null ? { sectionId: section.id, path: selectedFile } : null;
+  }, [section.id, selectedFile, onClearFileUpdates]);
+
+  useEffect(
+    () => () => {
+      const prev = prevViewedSingleFileRef.current;
+
+      if (prev !== null) {
+        clearFileUpdatesRef.current(prev.sectionId, prev.path);
+        prevViewedSingleFileRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const sourceKey = useMemo(() => sectionSourceCacheKey(section.source), [section.source]);
+  const filesWhitelistKey = useMemo(() => section.files?.join("\0") ?? "", [section.files]);
+  const expandedPathsKey = useMemo(
+    () => [...expandedLargePaths].toSorted().join("\0"),
+    [expandedLargePaths],
+  );
+
+  const commitsQuery = useSectionCommits(
+    workspaceDirectory,
+    section,
+    gitOverride,
+    hideWhitespace,
+    commitHistory,
+    commitLimit,
+  );
+
+  const commits = commitsQuery.data?.commits ?? [];
+  const totalCommits = commitsQuery.data?.totalCommits ?? commits.length;
+  const selectedCommit = useMemo(
+    () =>
+      selectedCommitHash === null ? undefined : commits.find((c) => c.hash === selectedCommitHash),
+    [commits, selectedCommitHash],
+  );
+  const selectedCommitIndex =
+    selectedCommit !== undefined ? commits.findIndex((c) => c.hash === selectedCommit.hash) : -1;
+
+  const diffQuery = useQuery({
+    queryKey: [
+      "ai-code-review",
+      "section-diff",
+      workspaceDirectory,
+      section.id,
+      section.directory,
+      sourceKey,
+      filesWhitelistKey,
+      section.git?.worktree ?? "",
+      section.git?.branch ?? "",
+      section.git?.baseBranch ?? "",
+      gitOverride?.worktree ?? "",
+      gitOverride?.branch ?? "",
+      gitOverride?.baseBranch ?? "",
+      selectedCommitHash,
+      hideWhitespace,
+      expandedPathsKey,
+    ],
+    queryFn: () =>
+      readSectionDiff({
+        workspaceDirectory,
+        section,
+        hideWhitespace,
+        ...(selectedCommitHash !== null ? { commitHash: selectedCommitHash } : {}),
+        ...(gitOverride !== undefined ? { gitOverride } : {}),
+        ...(expandedLargePaths.length > 0 ? { expandPaths: [...expandedLargePaths] } : {}),
+      }),
+    gcTime: 60_000,
+  });
+
+  // Refresh in place when user clicks the top refresh button without creating new cache keys.
+  const prevRefreshTokenRef = useRef(refreshToken);
+
+  useEffect(() => {
+    if (prevRefreshTokenRef.current === refreshToken) {
+      return;
+    }
+
+    prevRefreshTokenRef.current = refreshToken;
+    void diffQuery.refetch();
+    void commitsQuery.refetch();
+  }, [refreshToken, diffQuery, commitsQuery]);
+
+  useEffect(() => {
+    if (selectedCommitHash !== null) {
+      return;
+    }
+
+    const files = diffQuery.data?.files;
+
+    if (files === undefined) {
+      return;
+    }
+
+    const sectionKey = `${review.id}:${section.id}`;
+    const nextMap = new Map<string, string>();
+
+    for (const file of files) {
+      if (!("error" in file)) {
+        nextMap.set(file.path, file.version);
+      }
+    }
+
+    const prevMap = fileVersionsBySectionRef.current.get(sectionKey);
+
+    if (prevMap === undefined) {
+      fileVersionsBySectionRef.current.set(sectionKey, nextMap);
+
+      return;
+    }
+
+    const changedPaths: string[] = [];
+
+    for (const [path, version] of nextMap) {
+      if (prevMap.get(path) !== version) {
+        changedPaths.push(path);
+      }
+    }
+
+    fileVersionsBySectionRef.current.set(sectionKey, nextMap);
+
+    if (changedPaths.length > 0) {
+      onFilesDiffUpdated(section.id, changedPaths);
+    }
+  }, [diffQuery.data?.files, review.id, section.id, selectedCommitHash, onFilesDiffUpdated]);
+
+  const watchDirectory = commitsQuery.data?.resolvedDirectory ?? diffQuery.data?.resolvedDirectory;
+  const canAutoWatch =
+    section.source.kind !== "pull-request" &&
+    (section.source.kind !== "patch" || gitOverride !== undefined || section.git !== undefined) &&
+    watchDirectory !== undefined &&
+    diffQuery.data?.error === undefined;
+
+  const refetchSilently = useCallback(() => {
+    void diffQuery.refetch();
+    void commitsQuery.refetch();
+  }, [diffQuery, commitsQuery]);
+
+  useWindowFocus(() => {
+    if (canAutoWatch) {
+      refetchSilently();
+    }
+  });
+
+  useEffect(() => {
+    stopScrollAnchoring(mainScrollId);
+  }, [mainScrollId, diffQuery.data]);
+
+  const tryScrollToAnchor = useCallback(
+    (target: ScrollRequest): boolean => {
+      const replyKey =
+        Platform.OS === "web" && target.replyId !== undefined ? `reply:${target.replyId}` : null;
+      if (
+        scrollElementToTopInContainer(`${mainScrollId}__${replyKey ?? target.key}`, 16, mainScrollId)
+      ) {
+        return true;
+      }
+      if (replyKey !== null) return false;
+
+      const fileY = fileOffsetsRef.current.get(target.path);
+      const anchor = anchorOffsetsRef.current.get(target.key);
+
+      if (fileY === undefined || anchor === undefined || anchor.path !== target.path) {
+        return false;
+      }
+
+      const y = fileY + anchor.yInFile;
+
+      mainScrollRef.current?.scrollTo({ y: Math.max(0, y - 16), animated: false });
+
+      return true;
+    },
+    [mainScrollId],
+  );
+
+  const handleLayoutFile = useCallback(
+    (path: string, y: number) => {
+      fileOffsetsRef.current.set(path, y);
+
+      if (
+        pendingScroll !== null &&
+        pendingScroll.path === path &&
+        tryScrollToAnchor(pendingScroll)
+      ) {
+        setPendingScroll(null);
+      }
+    },
+    [pendingScroll, tryScrollToAnchor],
+  );
+
+  const handleLayoutAnchor = useCallback(
+    (anchorKey: string, path: string, yInFile: number) => {
+      anchorOffsetsRef.current.set(anchorKey, { path, yInFile });
+
+      if (
+        pendingScroll !== null &&
+        pendingScroll.key === anchorKey &&
+        tryScrollToAnchor(pendingScroll)
+      ) {
+        setPendingScroll(null);
+      }
+    },
+    [pendingScroll, tryScrollToAnchor],
+  );
+
+  useEffect(() => {
+    if (pendingScroll === null) {
+      return () => {};
+    }
+
+    if (tryScrollToAnchor(pendingScroll)) {
+      setPendingScroll(null);
+
+      return () => {};
+    }
+
+    // Retry briefly after React commits newly selected file / expanded FileCard DOM nodes.
+    const t1 = setTimeout(() => {
+      if (tryScrollToAnchor(pendingScroll)) {
+        setPendingScroll(null);
+      }
+    }, 32);
+    const t2 = setTimeout(() => {
+      if (tryScrollToAnchor(pendingScroll)) {
+        setPendingScroll(null);
+      }
+    }, 120);
+    const t3 = setTimeout(() => {
+      if (tryScrollToAnchor(pendingScroll)) {
+        setPendingScroll(null);
+      }
+    }, 300);
+
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+      clearTimeout(t3);
+    };
+  }, [pendingScroll, selectedFile, diffQuery.data, tryScrollToAnchor]);
+
+  useEffect(() => {
+    setPendingScroll(scrollRequest);
+  }, [scrollRequest]);
+
+  useEffect(() => {
+    if (scrollRequest === null) scrollToTop(mainScrollId);
+  }, [selectedFile, selectedCommitHash, section.id, scrollRequest, mainScrollId]);
+
+  const sectionAnnotations = useMemo(
+    () => review.annotations.filter((ann) => ann.sectionId === section.id),
+    [review.annotations, section.id],
+  );
+
+  const sectionComments = useMemo(
+    () => review.lineComments.filter((cmt) => cmt.sectionId === section.id),
+    [review.lineComments, section.id],
+  );
+
+  const annotationsByFile = useMemo(() => {
+    const map = new Map<string, ReviewAnnotation[]>();
+
+    for (const ann of sectionAnnotations) {
+      const list = map.get(ann.path) ?? [];
+
+      list.push(ann);
+      map.set(ann.path, list);
+    }
+
+    return map;
+  }, [sectionAnnotations]);
+
+  const commentsByFile = useMemo(() => {
+    const map = new Map<string, LineComment[]>();
+
+    for (const cmt of sectionComments) {
+      const list = map.get(cmt.path) ?? [];
+
+      list.push(cmt);
+      map.set(cmt.path, list);
+    }
+
+    return map;
+  }, [sectionComments]);
+
+  // Combine git-diff files with any annotated files (when filtering by a single commit, show
+  // strictly the files touched by that commit).
+  const allFiles = useMemo<SectionFileDiff[]>(() => {
+    const raw = diffQuery.data?.files ?? [];
+
+    if (selectedCommitHash !== null) {
+      return raw;
+    }
+
+    const seen = new Set(raw.map((f) => f.path));
+    const extra: SectionFileDiff[] = [];
+
+    for (const path of new Set([...annotationsByFile.keys(), ...commentsByFile.keys()])) {
+      if (!seen.has(path)) {
+        seen.add(path);
+        extra.push({
+          path,
+          version: "empty",
+          kind: "unchanged",
+          added: 0,
+          removed: 0,
+          hunks: [],
+          contents: [],
+          newLines: 0,
+        });
+      }
+    }
+
+    return [...raw, ...extra].toSorted((a, b) => compareGitHubDiffPath(a.path, b.path));
+  }, [diffQuery.data?.files, annotationsByFile, commentsByFile, selectedCommitHash]);
+
+  // Only mark a file's discussion as unread in commit mode when it overlaps the displayed hunks.
+  const commitMatched = useMemo(() => {
+    if (selectedCommitHash === null) {
+      return null;
+    }
+
+    const annIds = new Set<string>();
+    const cmtIds = new Set<string>();
+
+    for (const file of allFiles) {
+      if ("error" in file) {
+        continue;
+      }
+
+      const fileAnns = annotationsByFile.get(file.path) ?? [];
+      const fileCmts = commentsByFile.get(file.path) ?? [];
+      const layout = matchAnnotationsToHunks(fileAnns, fileCmts, file.hunks);
+
+      for (const bucket of layout.byHunk.values()) {
+        for (const ann of bucket.annotations) {
+          annIds.add(ann.id);
+        }
+
+        for (const cmt of bucket.lineComments) {
+          cmtIds.add(cmt.id);
+        }
+      }
+    }
+
+    return { annIds, cmtIds };
+  }, [selectedCommitHash, allFiles, annotationsByFile, commentsByFile]);
+
+  const displayedFiles = useMemo(() => {
+    if (selectedFile === null) {
+      return allFiles;
+    }
+
+    const match = allFiles.filter((f) => f.path === selectedFile);
+
+    return match.length > 0 ? match : allFiles;
+  }, [allFiles, selectedFile]);
+
+  const diffFilesStats = useMemo(() => {
+    const raw = diffQuery.data?.files;
+
+    if (raw === undefined || raw.length === 0) {
+      return null;
+    }
+
+    let files = 0;
+    let added = 0;
+    let removed = 0;
+
+    for (const file of raw) {
+      if ("error" in file) {
+        continue;
+      }
+
+      files += 1;
+      added += file.added;
+      removed += file.removed;
+    }
+
+    return files > 0 ? { files, added, removed } : null;
+  }, [diffQuery.data?.files]);
+
+  const scaleStats = diffFilesStats;
+
+  const mainWidth = panelWidth;
+  const showBeside = explanationPlacement === "beside" && mainWidth >= 780;
+  const rightRailWidth = mainWidth >= 1200 ? 380 : 320;
+  const codeWidth = showBeside ? mainWidth - rightRailWidth : mainWidth;
+  const sideBySide = diffMode === "split" ? true : diffMode === "inline" ? false : codeWidth >= 900;
+
+  const styles = useMemo(
+    () =>
+      StyleSheet.create({
+        root: { flex: 1, flexDirection: "row", minHeight: 0 },
+        guideStep: { fontSize: fonts.small, fontWeight: "700", color: theme.colors.accent },
+        liveBadge: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+          borderRadius: 10,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusSuccess), 0.14) ?? theme.colors.surface0,
+        },
+        liveDot: {
+          width: 6,
+          height: 6,
+          borderRadius: 3,
+          backgroundColor: theme.colors.statusSuccess,
+        },
+        liveText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.statusSuccess,
+        },
+        clearFilterLink: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.accent,
+        },
+        main: { flex: 1, minWidth: 0, minHeight: 0 },
+        metaBar: {
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+        },
+        dirBadge: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          paddingHorizontal: 8,
+          paddingVertical: 2,
+          borderRadius: 5,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        dirText: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          color: theme.colors.foreground,
+        },
+        scaleBadge: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: 8,
+          paddingVertical: 2,
+          borderRadius: 5,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        scaleFiles: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
+        scaleAdded: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: gh.addedText,
+        },
+        scaleRemoved: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: gh.removedText,
+        },
+        sourceText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
+        scrollContent: {
+          padding: 12,
+          paddingBottom: 120,
+        },
+        summaryBox: {
+          padding: 12,
+          marginBottom: 12,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+        },
+        errorBox: {
+          padding: 12,
+          marginBottom: 12,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.statusDanger,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusDanger), 0.1) ?? theme.colors.surface1,
+        },
+        errorText: {
+          fontSize: fonts.text,
+          color: theme.colors.statusDanger,
+        },
+        emptyText: {
+          padding: 20,
+          fontSize: fonts.text,
+          color: theme.colors.foregroundMuted,
+        },
+        bindRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: 12,
+          paddingVertical: 6,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        bindInput: {
+          flex: 1,
+          minWidth: 0,
+          paddingHorizontal: 8,
+          paddingVertical: 4,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          color: theme.colors.foreground,
+          fontSize: fonts.small,
+        },
+        bindSaveBtn: {
+          paddingHorizontal: 9,
+          paddingVertical: 4,
+          borderRadius: 5,
+          backgroundColor: theme.colors.accent,
+        },
+        bindSaveText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.surface0,
+        },
+        commitBanner: {
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 9,
+          marginBottom: 12,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: tintOf(processColor(theme.colors.accent), 0.4) ?? theme.colors.border,
+          backgroundColor: tintOf(processColor(theme.colors.accent), 0.08) ?? theme.colors.surface1,
+        },
+        commitHashPill: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 4,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        commitHashText: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.accent,
+        },
+        commitSubjectText: {
+          flex: 1,
+          minWidth: 160,
+          fontSize: fonts.text,
+          fontWeight: "600",
+          color: theme.colors.foreground,
+        },
+        commitNavBtn: {
+          paddingHorizontal: 7,
+          paddingVertical: 3,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+      }),
+    [theme, gh, fonts],
+  );
+
+  function fileHasUnreadUpdate(path: string): boolean {
+    if (selectedCommitHash === null && unreadDiffPaths.has(path)) {
+      return true;
+    }
+
+    const anns = annotationsByFile.get(path) ?? [];
+    const cmts = commentsByFile.get(path) ?? [];
+
+    return (
+      anns.some(
+        (ann) =>
+          unreadAnnotationIds.has(ann.id) &&
+          (commitMatched === null || commitMatched.annIds.has(ann.id)),
+      ) ||
+      cmts.some(
+        (cmt) =>
+          unreadCommentIds.has(cmt.id) &&
+          (commitMatched === null || commitMatched.cmtIds.has(cmt.id)),
+      )
+    );
+  }
+
+  const totalDisplayedHunkLines = useMemo(() => {
+    let lines = 0;
+
+    for (const file of displayedFiles) {
+      if ("error" in file) {
+        continue;
+      }
+
+      for (const hunk of file.hunks) {
+        lines += hunk.lines.length;
+      }
+    }
+
+    return lines;
+  }, [displayedFiles]);
+
+  // On large multi-file "all files" views, start unannotated files collapsed so thousands of
+  // unused diff-line DOM nodes aren't mounted on the host until the user clicks them.
+  const shouldAutoCollapseQuiet =
+    selectedFile === null &&
+    !expandAllQuietFiles &&
+    (displayedFiles.length > 12 || totalDisplayedHunkLines > 1500);
+
+  const quietCollapsedCount = useMemo(() => {
+    if (!shouldAutoCollapseQuiet) {
+      return 0;
+    }
+
+    let count = 0;
+
+    for (const file of displayedFiles) {
+      const hasAnns = (annotationsByFile.get(file.path)?.length ?? 0) > 0;
+      const hasCmts = (commentsByFile.get(file.path)?.length ?? 0) > 0;
+      const hasUnread = selectedCommitHash === null && unreadDiffPaths.has(file.path);
+
+      if (!hasAnns && !hasCmts && !hasUnread) {
+        count += 1;
+      }
+    }
+
+    return count;
+  }, [
+    shouldAutoCollapseQuiet,
+    displayedFiles,
+    annotationsByFile,
+    commentsByFile,
+    selectedCommitHash,
+    unreadDiffPaths,
+  ]);
+
+  const branchRangeLabel = formatBranchRangeLabel(
+    commitsQuery.data?.baseRef,
+    commitsQuery.data?.headRef,
+    commitsQuery.data?.branch,
+  );
+  const showSourceBadge =
+    selectedCommitHash === null &&
+    section.source.kind !== "range" &&
+    section.source.kind !== "commit";
+
+  return (
+    <View style={styles.root}>
+      {canAutoWatch && watchDirectory !== undefined ? (
+        <SectionAutoRefresh directory={watchDirectory} onChanged={refetchSilently} />
+      ) : null}
+
+      <View style={styles.main}>
+        <View style={styles.metaBar}>
+          {branchRangeLabel !== null ? (
+            <View style={styles.dirBadge}>
+              <Icon name="GitBranch" size={12} color={theme.colors.accent} />
+              <Text style={styles.dirText}>{branchRangeLabel}</Text>
+            </View>
+          ) : null}
+          {scaleStats !== null ? (
+            <View style={styles.scaleBadge}>
+              <Text style={styles.scaleFiles}>{String(scaleStats.files)} 文件</Text>
+              <Text style={styles.scaleAdded}>+{String(scaleStats.added)}</Text>
+              <Text style={styles.scaleRemoved}>-{String(scaleStats.removed)}</Text>
+              <DiffstatBar added={scaleStats.added} removed={scaleStats.removed} palette={gh} />
+            </View>
+          ) : null}
+          {showSourceBadge ? (
+            <Text style={styles.sourceText}>{sourceBadgeLabel(section.source)}</Text>
+          ) : null}
+          {canAutoWatch && selectedCommitHash === null ? (
+            <View style={styles.liveBadge}>
+              <View style={styles.liveDot} />
+              <Text style={styles.liveText}>自动同步 Diff</Text>
+            </View>
+          ) : null}
+
+          <View style={{ flex: 1 }} />
+
+          {selectedCommitHash !== null ? (
+            <Pressable
+              accessibilityRole="button"
+              style={styles.commitNavBtn}
+              onPress={() => setSelectedCommitHash(null)}
+            >
+              <Text style={styles.clearFilterLink}>Back to all changes</Text>
+            </Pressable>
+          ) : null}
+
+          {section.source.kind !== "pull-request" ? (
+            <Pressable
+              accessibilityRole="button"
+              style={styles.commitNavBtn}
+              onPress={() => {
+                if (!editingGitBinding) {
+                  const curPath =
+                    gitOverride?.worktree ?? section.git?.worktree ?? section.directory;
+                  const curBase = gitOverride?.baseBranch ?? section.git?.baseBranch;
+                  const curBranch = gitOverride?.branch ?? section.git?.branch;
+                  const refSuffix =
+                    curBase !== undefined && curBranch !== undefined
+                      ? ` @ ${curBase}..${curBranch}`
+                      : curBranch !== undefined
+                        ? ` @ ${curBranch}`
+                        : curBase !== undefined
+                          ? ` @ ${curBase}..HEAD`
+                          : "";
+
+                  setGitBindingDraft(`${curPath}${refSuffix}`);
+                }
+
+                setEditingGitBinding((open) => !open);
+              }}
+            >
+              <Text style={styles.sourceText}>
+                {gitOverride !== undefined ? "已绑定分支" : "绑定分支/路径"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        {editingGitBinding ? (
+          <View style={styles.bindRow}>
+            <TextInput
+              value={gitBindingDraft}
+              onChangeText={setGitBindingDraft}
+              onSubmitEditing={() => {
+                const parsed = parseManualGitTargetInput(gitBindingDraft);
+
+                if (parsed !== null) {
+                  onChangeGitOverride({
+                    worktree: parsed.worktree ?? parsed.directory,
+                    ...(parsed.branch !== undefined ? { branch: parsed.branch } : {}),
+                    ...(parsed.baseBranch !== undefined ? { baseBranch: parsed.baseBranch } : {}),
+                  });
+                  setEditingGitBinding(false);
+                }
+              }}
+              placeholder="Path @ base..branch (e.g. worktrees/feature @ origin/main..feature/api)"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={styles.bindInput}
+            />
+            <Pressable
+              accessibilityRole="button"
+              style={styles.bindSaveBtn}
+              onPress={() => {
+                const parsed = parseManualGitTargetInput(gitBindingDraft);
+
+                if (parsed !== null) {
+                  onChangeGitOverride({
+                    worktree: parsed.worktree ?? parsed.directory,
+                    ...(parsed.branch !== undefined ? { branch: parsed.branch } : {}),
+                    ...(parsed.baseBranch !== undefined ? { baseBranch: parsed.baseBranch } : {}),
+                  });
+                  setEditingGitBinding(false);
+                }
+              }}
+            >
+              <Text style={styles.bindSaveText}>确定</Text>
+            </Pressable>
+            {gitOverride !== undefined ? (
+              <Pressable
+                accessibilityRole="button"
+                style={styles.commitNavBtn}
+                onPress={() => {
+                  onChangeGitOverride(null);
+                  setEditingGitBinding(false);
+                }}
+              >
+                <Text style={styles.sourceText}>清除</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        {diffQuery.isPending && diffQuery.data === undefined ? (
+          <Loading />
+        ) : (
+          <ScrollView
+            ref={setMainScrollRef}
+            nativeID={mainScrollId}
+            style={{ flex: 1 }}
+            contentContainerStyle={styles.scrollContent}
+          >
+            <ScrollContainerIdContext value={mainScrollId}>
+              <ScrollContainerNodeContext value={scrollContainerNode}>
+                {selectedCommit !== undefined ? (
+                  <View style={styles.commitBanner}>
+                    <Text style={styles.guideStep}>
+                      Commit #{String(selectedCommitIndex + 1)}/{String(totalCommits)}
+                    </Text>
+                    <Text style={styles.commitSubjectText} numberOfLines={2}>
+                      {selectedCommit.subject}
+                    </Text>
+                    {selectedCommitIndex > 0 ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        style={styles.commitNavBtn}
+                        onPress={() => {
+                          const prev = commits[selectedCommitIndex - 1];
+
+                          if (prev !== undefined) {
+                            setSelectedCommitHash(prev.hash);
+                          }
+                        }}
+                      >
+                        <Text style={styles.sourceText}>上一条</Text>
+                      </Pressable>
+                    ) : null}
+                    {selectedCommitIndex >= 0 && selectedCommitIndex < commits.length - 1 ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        style={styles.commitNavBtn}
+                        onPress={() => {
+                          const next = commits[selectedCommitIndex + 1];
+
+                          if (next !== undefined) {
+                            setSelectedCommitHash(next.hash);
+                          }
+                        }}
+                      >
+                        <Text style={styles.sourceText}>下一条</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                ) : section.summary !== undefined && section.summary.trim().length > 0 ? (
+                  <View style={styles.summaryBox}>
+                    <Markdown>{section.summary}</Markdown>
+                  </View>
+                ) : null}
+
+                {diffQuery.error !== null ? (
+                  <View style={styles.errorBox}>
+                    <Text style={styles.errorText}>
+                      加载子目录 Diff 出错: {diffQuery.error.message}
+                    </Text>
+                  </View>
+                ) : null}
+
+                {diffQuery.data?.error !== undefined ? (
+                  <View style={styles.errorBox}>
+                    <Text style={styles.errorText}>{diffQuery.data.error}</Text>
+                  </View>
+                ) : null}
+
+                {quietCollapsedCount > 0 ? (
+                  <View
+                    style={[
+                      styles.summaryBox,
+                      { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 7 },
+                    ]}
+                  >
+                    <Text style={[styles.sourceText, { flex: 1 }]}>
+                      当前改动较大，已默认折叠 {String(quietCollapsedCount)}{" "}
+                      个无意见文件以节省主机内存（点击文件名或在左栏选择即可展开）
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      style={styles.commitNavBtn}
+                      onPress={() => {
+                        setExpandAllQuietFiles(true);
+                      }}
+                    >
+                      <Text style={styles.clearFilterLink}>全部展开</Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+
+                {displayedFiles.length === 0 ? (
+                  <Text style={styles.emptyText}>该子目录在所选范围内暂无代码改动。</Text>
+                ) : (
+                  displayedFiles.map((file) => {
+                    const fileAnns = annotationsByFile.get(file.path) ?? [];
+                    const fileCmts = commentsByFile.get(file.path) ?? [];
+                    const hasDiffUpdate =
+                      selectedCommitHash === null && unreadDiffPaths.has(file.path);
+                    const hasAnyUnread = fileHasUnreadUpdate(file.path);
+                    const isQuietFile =
+                      fileAnns.length === 0 && fileCmts.length === 0 && !hasDiffUpdate;
+
+                    return (
+                      <FileCard
+                        key={file.path}
+                        file={file}
+                        annotations={fileAnns}
+                        lineComments={fileCmts}
+                        onlyMatchedAnnotations={selectedCommitHash !== null}
+                        sideBySide={sideBySide}
+                        showBeside={showBeside}
+                        rightRailWidth={rightRailWidth}
+                        activeAnnotationId={activeAnnotationId}
+                        onSelectAnnotation={onSelectAnnotation}
+                        draftTextOf={draftTextOf}
+                        commentDraftTextOf={commentDraftTextOf}
+                        savingDraftIds={savingDraftIds}
+                        unreadAnnotationIds={unreadAnnotationIds}
+                        newAgentReplyAnnotationIds={newAgentReplyAnnotationIds}
+                        unreadCommentIds={unreadCommentIds}
+                        newAgentReplyCommentIds={newAgentReplyCommentIds}
+                        hasDiffUpdate={hasDiffUpdate}
+                        hasAnyUnread={hasAnyUnread}
+                        defaultCollapsed={shouldAutoCollapseQuiet && isQuietFile}
+                        forceExpanded={expandAllQuietFiles || selectedFile === file.path}
+                        expandForTarget={pendingScroll?.path === file.path}
+                        onExpandLargeFile={handleExpandLargeFile}
+                        onFileViewed={() => {
+                          onClearFileUpdates(section.id, file.path);
+                        }}
+                        onClearAnnotationUnread={onClearAnnotationUnread}
+                        onLayoutFile={handleLayoutFile}
+                        onLayoutAnchor={handleLayoutAnchor}
+                        commenting={commenting}
+                        onStartComment={setCommenting}
+                        onCancelComment={() => {
+                          setCommenting(null);
+                        }}
+                        sending={sending}
+                        onToggleResolved={onToggleResolved}
+                        onChangeDraftText={onChangeDraftText}
+                        onSendImmediateReply={onSendImmediateReply}
+                        onDeleteReply={onDeleteReply}
+                        onAddLineComment={onAddLineComment}
+                        onEditLineComment={onEditLineComment}
+                        onDeleteLineComment={onDeleteLineComment}
+                        onSendLineCommentImmediate={onSendLineCommentImmediate}
+                        onToggleLineCommentResolved={onToggleLineCommentResolved}
+                        onChangeCommentDraftText={onChangeCommentDraftText}
+                        onSendLineCommentFollowUp={onSendLineCommentFollowUp}
+                        onDeleteLineCommentReply={onDeleteLineCommentReply}
+                        theme={theme}
+                      />
+                    );
+                  })
+                )}
+              </ScrollContainerNodeContext>
+            </ScrollContainerIdContext>
+          </ScrollView>
+        )}
+      </View>
+    </View>
+  );
+}

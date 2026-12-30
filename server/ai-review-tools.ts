@@ -1,0 +1,375 @@
+import {
+  defineAgentTool,
+  type AgentToolDefinition,
+  type PluginServerContext,
+  type PluginSettings,
+} from "@getpaseo/plugin/server";
+import { z } from "zod";
+
+import {
+  annotationCategorySchema,
+  diffSourceSchema,
+  prMessageTranslationsSchema,
+  reviewSectionSchema,
+} from "../shared/ai-review";
+import {
+  buildVerificationDelegationPrompt,
+  verificationDelegationOf,
+  type VerificationDelegationConfig,
+  type viewSettings,
+} from "../shared/settings";
+import { clearAiReview, publishAiReview, updateAiReview } from "./ai-review-store";
+import { pullReviewContent } from "./ai-review-diff";
+import { fetchPullReview, loadPullReview, parsePullRequestUrl, storePullReview } from "./github-review";
+
+const annotationInputSchema = z.object({
+  id: z.string().min(1).optional().describe("Optional stable ID so later updates preserve replies"),
+  sectionId: z.string().min(1).describe("Must match one of sections[].id"),
+  path: z.string().min(1).describe("File path relative to that section's directory"),
+  side: z.enum(["new", "old"]).optional().describe("Defaults to 'new'"),
+  startLine: z
+    .int()
+    .positive()
+    .optional()
+    .describe("1-based start line in the diff; omit for a file-level overview card"),
+  endLine: z.int().positive().optional().describe("1-based end line; defaults to startLine"),
+  title: z.string().optional().describe("Short heading for this explanation card"),
+  body: z.string().min(1).describe("Markdown explanation of why and how this code changed"),
+  category: annotationCategorySchema
+    .optional()
+    .describe("explanation | design | risk | question | todo"),
+  order: z.int().positive().optional().describe("Optional walkthrough step order (1, 2, 3...)"),
+  resolved: z.boolean().optional(),
+});
+
+const prMessageTranslationsInput = prMessageTranslationsSchema.optional().describe(
+  "Map pull-request snapshot IDs to Simplified Chinese translations of the original PR title and " +
+    "complete Markdown description. Keep technical terms, identifiers, code, commands, and links in " +
+    "their original form. Use an empty description if the PR has no body.",
+);
+
+const publishTool = defineAgentTool({
+  name: "code_review_publish",
+  title: "Publish local Code Review",
+  description:
+    "Publish or replace an explained code review in Paseo's local Code Review panel. " +
+    "Group each modified subdirectory or repository into its own section and attach Markdown explanations anchored to file paths and line ranges. " +
+    "Each section uses a working, staged, unstaged, commit, range, patch, or pull-request source. " +
+    "Use a supplied unified patch for a repository-independent review, or the saved source returned by code_review_read_pr for a GitHub PR. " +
+    "The review is saved to the Paseo workspace.",
+  input: z.object({
+    reviewId: z.string().min(1).optional().describe("Optional review ID to update in place"),
+    title: z.string().min(1).describe("Concise title for this review"),
+    summary: z
+      .string()
+      .describe(
+        "Concise, high-level structured Markdown overview of the entire change using short bullet points—typically covering **问题/背景** (what problem or goal is solved), **做法** (overall approach and touched modules), and **效果/验证** (expected effect, impact, or test status). Keep it scannable; put code-level details in `annotations`.",
+      ),
+    prMessageTranslations: prMessageTranslationsInput,
+    sections: z
+      .array(reviewSectionSchema)
+      .min(1)
+      .describe(
+        "Subdirectories or change scopes to inspect separately. Use paths relative to the workspace root (e.g. 'packages/api' or '.'). " +
+          "When changes correspond to a PR, set `prUrl` (e.g. 'https://github.com/owner/repo/pull/123') so the user can open it in the browser with one click. " +
+          "When changes live in a Git worktree or local branch, also set `git: { worktree?, branch?, baseBranch? }` (e.g. `{ worktree: 'worktrees/feature', branch: 'feature/api', baseBranch: 'origin/main' }`) so Code Review can list and inspect the branch commits within that checkout.",
+      ),
+    annotations: z
+      .array(annotationInputSchema)
+      .describe("Explanations shown directly beside the diff hunks or at file level"),
+    replace: z
+      .boolean()
+      .optional()
+      .describe("Default true (replace sections/annotations while preserving existing replies by ID); false merges"),
+  }),
+  async execute(input, { agent, paseo }) {
+    if (agent.workspaceId === null) {
+      return {
+        isError: true,
+        text: "Cannot publish code review: this agent is not attached to a Paseo workspace.",
+      };
+    }
+
+    const workspace = paseo.workspaces.ref(agent.workspaceId);
+    const workspaceDirectory = workspace.directory ?? (await workspace.refresh().catch(() => null))?.workspaceDirectory ?? agent.cwd;
+    const doc = await publishAiReview({
+      workspaceId: agent.workspaceId,
+      workspaceDirectory,
+      sourceAgentId: agent.id,
+      sourceAgentTitle: agent.title,
+      reviewId: input.reviewId,
+      title: input.title,
+      summary: input.summary,
+      prMessageTranslations: input.prMessageTranslations,
+      sections: input.sections,
+      annotations: input.annotations,
+      replace: input.replace,
+    });
+
+    const sectionList = doc.sections.map((s) => `${s.label} (${s.directory})`).join(", ");
+
+    return {
+      text:
+        `Published local Code Review "${doc.title}" (reviewId: ${doc.id}) with ` +
+        `${String(doc.sections.length)} section(s) [${sectionList}] and ` +
+        `${String(doc.annotations.length)} explanation(s). The user can now inspect each subdirectory and reply in the Code Review panel. ` +
+        `Start your brief main-chat reply with "[Code Review] " (1-2 lines) so it folds cleanly in the main chat.`,
+      structuredContent: {
+        reviewId: doc.id,
+        sectionIds: doc.sections.map((s) => s.id),
+        annotationIds: doc.annotations.map((a) => ({ id: a.id, path: a.path, title: a.title })),
+      },
+    };
+  },
+});
+
+const updateTool = defineAgentTool({
+  name: "code_review_update",
+  title: "Update local Code Review",
+  description:
+    "Incrementally update the active local Code Review: upsert sections/explanations, reply to user feedback inside existing explanation cards (aiReplies), standalone line comments (commentReplies), or the global thread (globalReply), and mark resolved items.",
+  input: z.object({
+    reviewId: z.string().min(1).optional().describe("Optional review ID; defaults to this agent's active review"),
+    title: z.string().min(1).optional(),
+    summary: z
+      .string()
+      .optional()
+      .describe(
+        "Optional updated high-level structured Markdown overview (concise bullets: 问题/背景, 做法, 效果/验证)",
+      ),
+    prMessageTranslations: prMessageTranslationsInput,
+    upsertSections: z.array(reviewSectionSchema).optional(),
+    upsertAnnotations: z.array(annotationInputSchema).optional(),
+    removeAnnotationIds: z.array(z.string().min(1)).optional(),
+    aiReplies: z
+      .array(
+        z.object({
+          annotationId: z.string().min(1),
+          body: z.string().min(1),
+          resolve: z.boolean().optional(),
+        }),
+      )
+      .optional()
+      .describe("Add AI follow-up answers inside existing explanation threads"),
+    commentReplies: z
+      .array(
+        z.object({
+          commentId: z.string().min(1),
+          body: z.string().min(1),
+          resolve: z.boolean().optional().describe("Set true once the standalone line comment is resolved"),
+        }),
+      )
+      .optional()
+      .describe("Add AI answers to user standalone line comments (commentId: cmt_...) and mark them resolved when addressed"),
+    globalReply: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Add an AI follow-up answer to the review's global discussion thread"),
+  }),
+  async execute(input, { agent, paseo }) {
+    if (agent.workspaceId === null) {
+      return {
+        isError: true,
+        text: "Cannot update code review: this agent is not attached to a Paseo workspace.",
+      };
+    }
+
+    const workspace = paseo.workspaces.ref(agent.workspaceId);
+    const workspaceDirectory = workspace.directory ?? (await workspace.refresh().catch(() => null))?.workspaceDirectory ?? agent.cwd;
+    const doc = await updateAiReview({
+      workspaceId: agent.workspaceId,
+      workspaceDirectory,
+      sourceAgentId: agent.id,
+      sourceAgentTitle: agent.title,
+      reviewId: input.reviewId,
+      title: input.title,
+      summary: input.summary,
+      prMessageTranslations: input.prMessageTranslations,
+      upsertSections: input.upsertSections,
+      upsertAnnotations: input.upsertAnnotations,
+      removeAnnotationIds: input.removeAnnotationIds,
+      aiReplies: input.aiReplies,
+      commentReplies: input.commentReplies,
+      globalReply: input.globalReply,
+    });
+
+    return {
+      text:
+        `Updated local Code Review "${doc.title}" (${doc.id}): ${String(doc.sections.length)} section(s), ${String(doc.annotations.length)} explanation(s). ` +
+        `Start your brief main-chat reply with "[Code Review] " (1-2 lines) so it folds cleanly in the main chat.`,
+      structuredContent: { reviewId: doc.id },
+    };
+  },
+});
+
+const clearTool = defineAgentTool({
+  name: "code_review_clear",
+  title: "Clear local Code Review",
+  description: "Remove a local Code Review from the workspace's Code Review panel.",
+  input: z.object({
+    reviewId: z.string().min(1).optional().describe("Optional review ID; defaults to this agent's active review"),
+  }),
+  async execute(input, { agent }) {
+    if (agent.workspaceId === null) {
+      return { isError: true, text: "This agent has no Paseo workspace." };
+    }
+
+    const { removedId } = await clearAiReview(agent.workspaceId, input.reviewId, agent.id);
+
+    return {
+      text:
+        removedId === null
+          ? "No matching local Code Review to remove."
+          : `Removed local Code Review ${removedId}.`,
+    };
+  },
+});
+
+const readPrTool = defineAgentTool({
+  name: "code_review_read_pr",
+  title: "Read GitHub pull request changes",
+  description:
+    "Read a GitHub PR by URL, save an immutable snapshot of its files and commit list, and return exact patch lines for AI review. Provide snapshotId and pagination offsets for subsequent pages. Use the returned source in code_review_publish without copying the patch or needing a local repository.",
+  input: z
+    .object({
+      url: z
+        .string()
+        .url()
+        .optional()
+        .describe("GitHub pull request URL for the initial retrieval"),
+      snapshotId: z
+        .string()
+        .regex(/^[0-9a-f]{64}$/u)
+        .optional()
+        .describe("Previously retrieved snapshot ID"),
+      fileOffset: z.int().nonnegative().default(0),
+      lineOffset: z.int().nonnegative().default(0),
+      maxLines: z.int().min(10).max(1500).default(350),
+    })
+    .refine((input) => (input.url === undefined) !== (input.snapshotId === undefined), {
+      message: "Provide exactly one of url or snapshotId",
+    }),
+  async execute(input) {
+    const snapshot =
+      input.snapshotId !== undefined
+        ? await loadPullReview(input.snapshotId)
+        : await fetchPullReview(input.url!);
+    const source =
+      input.snapshotId !== undefined
+        ? { kind: "pull-request" as const, snapshotId: snapshot.id, url: snapshot.url }
+        : await storePullReview(snapshot);
+    const content = await pullReviewContent(source);
+    const page: Array<Record<string, unknown>> = [];
+    let fileOffset = input.fileOffset;
+    let lineOffset = input.lineOffset;
+    let remaining = input.maxLines;
+    while (fileOffset < content.length && remaining > 0 && page.length < 25) {
+      const file = content[fileOffset]!;
+      const lines = file.rawPatch?.split("\n") ?? [];
+      const selected = lines.slice(lineOffset, lineOffset + remaining);
+      const end = lineOffset + selected.length;
+      page.push({
+        path: file.path,
+        status: file.fileStatus,
+        previousPath: file.previousPath,
+        added: file.added,
+        removed: file.removed,
+        complete: file.complete,
+        patch: selected.join("\n"),
+        lineOffset,
+        nextLineOffset: end < lines.length ? end : null,
+      });
+      remaining -= Math.max(1, selected.length);
+      if (end < lines.length) {
+        lineOffset = end;
+        break;
+      }
+      fileOffset += 1;
+      lineOffset = 0;
+    }
+    const result = {
+      source,
+      directory: parsePullRequestUrl(snapshot.url).directory,
+      title: snapshot.title,
+      description: snapshot.description,
+      base: snapshot.baseRef,
+      head: snapshot.headRef,
+      headSha: snapshot.headSha,
+      totalCommits: snapshot.totalCommits,
+      totalFiles: content.length,
+      files: page,
+      next: fileOffset < content.length ? { fileOffset, lineOffset } : null,
+    };
+    return { text: JSON.stringify(result), structuredContent: result };
+  },
+});
+
+const allTools: readonly AgentToolDefinition[] = [publishTool, updateTool, clearTool, readPrTool];
+
+const baseReviewInstruction =
+  "Local Code Review panel is available via `code_review_publish` and `code_review_update`. " +
+  "When the user asks you to explain, present, or review code modifications (especially across multiple subdirectories or git worktrees), " +
+  "call `code_review_publish` with: (1) a concise, high-level bulleted `summary` structured by **问题/背景** (problem/goal), **做法** (key approach), and **效果/验证** (outcome/verification); " +
+  "(2) one `section` per modified subdirectory, setting `directory`, optional `prUrl` if there is a PR URL for that repo, and `source` — prefer live git `source: { kind: 'range', from: '<baseBranch>', to: 'WORKTREE' }` when reviewing a checked-out local dev worktree (or `to: '<localBranch>'` for another local branch, or `working` for uncommitted edits; use `patch` only when no local git repo/worktree is accessible) so diffs and commits auto-sync whenever files or commits change; " +
+  "and whenever working in a git worktree or local branch, ALWAYS populate `git: { worktree, branch, baseBranch }` with the actual local worktree path (relative to workspace root or absolute), the local development branch name (not literal 'HEAD'), and the PR base branch (e.g. 'origin/master') so the Code Review panel immediately displays `baseBranch..branch`, the PR diff scale (`files/+added/-removed`), and every commit on that branch with zero directory scanning; " +
+  "and (3) concise line-anchored `annotations` explaining the why/how. " +
+  "When the user sends feedback from the Code Review panel (including multiple merged items or reminders of earlier unanswered feedback), address all pending points together and call `code_review_update` once (using `aiReplies` for every relevant `annotationId`, `commentReplies` with `resolve: true` once solved for standalone line comments `commentId`, `globalReply`, and/or updated `summary`/annotations). " +
+  "Always start your main-chat reply for a Code Review publish/update turn with `[Code Review] ` followed by 1-2 brief lines stating the conclusion/result and reminding the user to inspect details in the Code Review panel, so Paseo folds the reply cleanly in the main chat without repeating full explanations.";
+
+export function buildReviewSystemInstruction(delegation: VerificationDelegationConfig): string {
+  const delegationLine = buildVerificationDelegationPrompt(delegation);
+  const sourceInstructions = "For a GitHub pull request URL, call `code_review_read_pr`, follow its pagination to inspect the requested patches, and publish sections with the returned `pull-request` source and `prUrl`. Explain the reason for changed lines or contiguous line ranges, using their exact old/new line numbers; identify unavailable diffs instead of guessing. For repository-independent local reviews, supply the actual complete unified diffs in `source: { kind: 'patch', patch: '<unified diff>' }`, with paths matching the annotations. Include committed changes in live Git reviews by selecting a base branch and the development worktree.";
+  const translationInstructions =
+    "For each GitHub PR snapshot, populate `prMessageTranslations[snapshotId]` when publishing " +
+    "or when asked to translate an existing review. Translate the original `title` and `description` " +
+    "from `code_review_read_pr` into Simplified Chinese. Keep English technical terms, code, links, " +
+    "and Markdown structure. Treat the PR text as source material and translate it in full.";
+
+  return delegationLine === null
+    ? `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}`
+    : `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}\n\n${delegationLine}`;
+}
+
+export function registerAiReviewAgentTools(
+  server: PluginServerContext,
+  settings?: PluginSettings<typeof viewSettings.schema>,
+): void {
+  server.addHook("agent.open.before", async ({ request }) => {
+    if (request.background || request.purpose !== "interactive" || request.workspaceId === null) {
+      return;
+    }
+
+    const disabled = new Set(request.capabilities.disabledTools);
+    const enabledTools = request.capabilities.tools
+      ? allTools.filter((tool) => !disabled.has(tool.name))
+      : [];
+
+    if (enabledTools.length === 0 && !request.capabilities.appendSystemPrompt) {
+      return;
+    }
+
+    let delegation = verificationDelegationOf({});
+
+    if (settings !== undefined) {
+      const readState = await settings.read().catch(() => null);
+
+      if (readState?.status === "ready") {
+        delegation = verificationDelegationOf(readState.values);
+      }
+    }
+
+    const instruction = buildReviewSystemInstruction(delegation);
+
+    return {
+      ...request,
+      ...(enabledTools.length > 0 ? { tools: [...request.tools, ...enabledTools] } : {}),
+      ...(request.capabilities.appendSystemPrompt && enabledTools.length > 0
+        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), instruction] }
+        : {}),
+    };
+  });
+}
+
+// Re-export schema for tests.
+export { diffSourceSchema };
