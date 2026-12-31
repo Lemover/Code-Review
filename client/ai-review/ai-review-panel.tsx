@@ -24,6 +24,8 @@ import {
   aiReviewWatchRpc,
   type AiReviewDocument,
   type AiReviewReplyAction,
+  type ReviewFileUpdate,
+  type ReviewHunkLocation,
   type SectionGitTarget,
   type SectionPrLink,
   type ThreadReply,
@@ -71,6 +73,7 @@ import {
   sourceBadgeLabel,
   splitThreadReplies,
   unansweredSentFeedbackOf,
+  unreadFileUpdates,
   unreadReviewReplies,
   type DraftItem,
   type UnreadReviewReply,
@@ -865,6 +868,10 @@ export function AiReviewPanel({
         : unreadReviewReplies(activeReview, new Set(readReplyIds)),
     [activeReview, readReplyIds],
   );
+  const unreadUpdates = useMemo(
+    () => activeReview === undefined ? [] : unreadFileUpdates(activeReview, new Set(readReplyIds)),
+    [activeReview, readReplyIds],
+  );
   const newAgentReplyAnnotationIds = useMemo(
     () =>
       new Set(unreadReplies.flatMap((reply) => reply.kind === "annotation" ? [reply.threadId] : [])),
@@ -1378,8 +1385,8 @@ export function AiReviewPanel({
 
   const clearAllUnread = useCallback(() => {
     clearUpdateBadges();
-    markRepliesRead(unreadReplies.map((reply) => reply.id));
-  }, [clearUpdateBadges, markRepliesRead, unreadReplies]);
+    markRepliesRead([...unreadReplies, ...unreadUpdates].map(({ id }) => id));
+  }, [clearUpdateBadges, markRepliesRead, unreadReplies, unreadUpdates]);
 
   const resolveTargetAgentId = useCallback(
     async (review: AiReviewDocument): Promise<string | null> => {
@@ -1444,8 +1451,8 @@ export function AiReviewPanel({
         return;
       }
       await paseo.agents.ref(targetId).send([
-        `Update Code Review \`${review.id}\` using \`code_review_read_updates\`. Follow the returned pages and explain the pending changes.`,
-        "Preserve existing threads and reuse annotation IDs where an explanation needs revision.",
+        `Update Code Review \`${review.id}\` using \`code_review_read_updates\`. Follow all pages and focus on the pending hunks.`,
+        "Keep the full review, including previous explanations and discussions. Reuse annotation IDs where an explanation needs revision.",
         "Apply the result with code_review_update using the returned reviewedRevision. Update the summary if the changes affect it.",
       ].join("\n"), { activeTurnBehavior: "queue" });
       toast.show("Incremental review requested.", { variant: "success" });
@@ -1770,13 +1777,19 @@ export function AiReviewPanel({
     if (compact) setNavigationVisible(false);
   }
 
-  function jumpToDiscussion(sectionId: string, path: string, key: string, replyId?: string) {
+  function jumpToDiscussion(
+    sectionId: string,
+    path: string,
+    key: string,
+    replyId?: string,
+    updateHunk?: ReviewHunkLocation | null,
+  ) {
     setCommitSelection(null);
     setActiveTab(sectionId);
     setSelectedFile(path);
     setActiveAnnotationId(key.startsWith("ann:") ? key.slice(4) : null);
     scrollNonceRef.current += 1;
-    setScrollRequest({ key, path, nonce: scrollNonceRef.current, replyId });
+    setScrollRequest({ key, path, nonce: scrollNonceRef.current, replyId, updateHunk });
     if (compact) setNavigationVisible(false);
   }
 
@@ -1788,6 +1801,15 @@ export function AiReviewPanel({
       jumpToDiscussion(reply.sectionId, reply.path, `${prefix}:${reply.threadId}`, reply.id);
     }
     setReplyJump((previous) => ({ id: reply.id, nonce: (previous?.nonce ?? 0) + 1 }));
+  }
+
+  function openUnreadUpdate(update: ReviewFileUpdate) {
+    markReplyRead(update.id);
+    if (update.annotationId !== undefined) {
+      jumpToDiscussion(update.sectionId, update.path, `ann:${update.annotationId}`);
+    } else {
+      jumpToDiscussion(update.sectionId, update.path, `file:${update.path}`, undefined, update.hunks?.[0] ?? null);
+    }
   }
 
   const styles = useMemo(
@@ -2401,6 +2423,9 @@ export function AiReviewPanel({
               unreadReplies={unreadReplies}
               onOpenReply={openUnreadReply}
               onDismissReply={markReplyRead}
+              unreadUpdates={unreadUpdates}
+              onOpenUpdate={openUnreadUpdate}
+              onDismissUpdate={markReplyRead}
               drafts={drafts}
               clearUnread={clearAllUnread}
               visible={showNavigation}

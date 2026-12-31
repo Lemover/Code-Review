@@ -54,7 +54,9 @@ Open an agent session in a Paseo workspace with Code Review loaded. Ask the agen
 
 The panel follows local Git changes and checks the current GitHub PR about every two minutes while open. Use **Refresh** to check immediately. Existing local reviews start tracking changes from their first successful refresh. Replacing a supplied patch with `code_review_update` also identifies changed files.
 
-Changed files are marked **Needs review**. Choose **Review updates** to ask the source agent to read just those files with `code_review_read_updates` and apply the result to the same review. Existing explanation IDs, replies, drafts, and resolution states carry over. A discussion follows its line when the refreshed diff has an unambiguous match. Older discussions with no verified line remain accessible in their file. If the code changes during the AI review, the agent checks the new revision before updating it.
+The review keeps the complete diff and its existing explanations. Choose **Review updates** to ask the source agent to review the pending hunks with `code_review_read_updates` and apply the result to the same review. The file tree shows the pending hunk count alongside the existing resolved and total review item counts. Existing explanation IDs, replies, drafts, and resolution states carry over. A discussion follows its line when the refreshed diff has an unambiguous match. Older discussions with no verified line remain accessible in their file. If the code changes during the AI review, the agent checks the new revision before updating it.
+
+**Unread updates** lists files with newly changed code or updated explanations. Select a notice to jump to its location. You can collapse the list or dismiss a notice. Dismissed hunks still count as pending until reviewed.
 
 ## GitHub comments
 

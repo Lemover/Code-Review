@@ -8,6 +8,7 @@ import type {
   GitRepoTargetInput,
   LineComment,
   ReviewAnnotation,
+  ReviewFileUpdate,
   ReviewSection,
   SectionCommit,
   SectionFileDiff,
@@ -538,6 +539,19 @@ export function unreadReviewReplies(
   }
 
   return unread.toSorted((a, b) => b.createdAt - a.createdAt);
+}
+
+export function unreadFileUpdates(review: AiReviewDocument, readIds: ReadonlySet<string>): ReviewFileUpdate[] {
+  const sections = new Map(review.sections.map((section) => [section.id, section]));
+  const updates = review.fileUpdates ?? [];
+  const fromEarlierReviews = (review.pendingChanges ?? [])
+    .filter(({ sectionId, path }) => !updates.some((update) => update.sectionId === sectionId && update.path === path))
+    .map((change) => ({
+      ...change,
+      id: `file:${JSON.stringify([change.sectionId, change.path, sections.get(change.sectionId)?.revision])}`,
+    }));
+  return [...updates].reverse().concat(fromEarlierReviews)
+    .filter(({ id, sectionId }) => sections.has(sectionId) && !readIds.has(id));
 }
 
 export function draftItemsOf(review: AiReviewDocument): DraftItem[] {

@@ -10,6 +10,7 @@ import {
   type AiReviewDocument,
   type PrComment,
   type ReviewFile,
+  type ReviewFileUpdate,
   type ReviewSection,
   type SectionGitTarget,
 } from "../../shared/ai-review";
@@ -50,6 +51,7 @@ interface NavigationFile extends ReviewFile {
   unread: boolean;
   pending: boolean;
   needsReview: boolean;
+  pendingHunks: number;
   githubComments: number;
 }
 
@@ -73,6 +75,9 @@ interface Props {
   unreadReplies: readonly UnreadReviewReply[];
   onOpenReply: (reply: UnreadReviewReply) => void;
   onDismissReply: (id: string) => void;
+  unreadUpdates: readonly ReviewFileUpdate[];
+  onOpenUpdate: (update: ReviewFileUpdate) => void;
+  onDismissUpdate: (id: string) => void;
   drafts: readonly DraftItem[];
   clearUnread: () => void;
   visible: boolean;
@@ -100,6 +105,9 @@ export function ReviewNavigator({
   unreadReplies,
   onOpenReply,
   onDismissReply,
+  unreadUpdates,
+  onOpenUpdate,
+  onDismissUpdate,
   drafts,
   clearUnread,
   visible,
@@ -113,6 +121,7 @@ export function ReviewNavigator({
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [commitsOpen, setCommitsOpen] = useState(false);
   const [repliesOpen, setRepliesOpen] = useState(true);
+  const [updatesOpen, setUpdatesOpen] = useState(true);
   const [browseHistory, setBrowseHistory] = useState(false);
   const [commitLimit, setCommitLimit] = useState(100);
   const activeOverride = activeSection === undefined ? undefined : gitOverrides[activeSection.id];
@@ -164,6 +173,7 @@ export function ReviewNavigator({
     }
     const inCommit = selection?.scope === commitScope(section, gitOverrides[section.id]);
     const pendingChanges = inCommit ? [] : (review.pendingChanges ?? []).filter(({ sectionId }) => sectionId === section.id);
+    const pendingByPath = new Map(pendingChanges.map((change) => [change.path, change]));
     const remote = prComments.get(section.id) ?? [];
     const sectionFiles = new Map((data?.files ?? []).map((file): [string, ReviewFile] => [file.path, file]));
     const historical = inCommit ? [] : [
@@ -204,7 +214,8 @@ export function ReviewNavigator({
           anns.some(isAnnotationAwaitingReply) ||
           comments.some(isLineCommentAwaitingReply) ||
           drafts.some((draft) => draft.sectionId === section.id && draft.path === file.path),
-        needsReview: pendingChanges.some(({ path }) => path === file.path),
+        needsReview: pendingByPath.has(file.path),
+        pendingHunks: pendingByPath.get(file.path)?.hunks?.length ?? 0,
         githubComments: remote.filter(({ path }) => path === file.path).length,
       });
     }
@@ -262,7 +273,7 @@ export function ReviewNavigator({
       ? selection.hash
       : null;
   const hasUnread =
-    unreadAnnotations.size + unreadComments.size + unreadDiffs.size + unreadReplies.length > 0;
+    unreadAnnotations.size + unreadComments.size + unreadDiffs.size + unreadReplies.length + unreadUpdates.length > 0;
   const hasCommits =
     activeSection !== undefined &&
     (activeSection.source.kind !== "patch" ||
@@ -339,8 +350,16 @@ export function ReviewNavigator({
   function signals(file: NavigationFile): ReactElement {
     return (
       <>
-        {file.needsReview ? <View accessibilityLabel="Needs another review"
-          style={[styles.dot, { backgroundColor: theme.colors.accent }]} /> : null}
+        {file.pendingHunks > 0 ? (
+          <Text
+            accessibilityLabel={`${file.pendingHunks} ${file.pendingHunks === 1 ? "hunk" : "hunks"} pending review`}
+            style={styles.badge}
+          >
+            {file.pendingHunks} pending
+          </Text>
+        ) : file.needsReview ? (
+          <View accessibilityLabel="Needs another review" style={[styles.dot, { backgroundColor: theme.colors.accent }]} />
+        ) : null}
         {file.githubComments > 0 ? <Text accessibilityLabel={`${file.githubComments} GitHub comments`}
           style={styles.totalCount}>GH {file.githubComments}</Text> : null}
         {file.unread ? (
@@ -717,6 +736,51 @@ export function ReviewNavigator({
             ) : null}
             {renderNodes(tree, 0)}
           </ScrollView>
+          {unreadUpdates.length > 0 ? (
+            <View style={styles.replies}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: updatesOpen }}
+                style={styles.head}
+                onPress={() => setUpdatesOpen((open) => !open)}
+              >
+                <Icon name={updatesOpen ? "ChevronDown" : "ChevronRight"} size={12} color={theme.colors.foregroundMuted} />
+                <Icon name="GitCompare" size={13} color={theme.colors.accent} />
+                <Text style={styles.headerText}>Unread updates ({unreadUpdates.length})</Text>
+              </Pressable>
+              {updatesOpen ? (
+                <ScrollView style={styles.replyList}>
+                  {unreadUpdates.map((update) => {
+                    const count = update.hunks?.length ?? 0;
+                    const detail = update.annotationId !== undefined ? "Review updated"
+                      : update.removed ? "Removed from the diff"
+                        : count === 0 ? "File updated" : `${count} changed ${count === 1 ? "hunk" : "hunks"}`;
+                    return (
+                      <View key={update.id} style={styles.replyRow}>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Open update for ${update.path}`}
+                          style={styles.replyLink}
+                          onPress={() => onOpenUpdate(update)}
+                        >
+                          <Text style={styles.replyQuestion} numberOfLines={1}>{update.path}</Text>
+                          <Text style={styles.replyDetail} numberOfLines={1}>{detail}</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Dismiss update for ${update.path}`}
+                          style={styles.dismissReply}
+                          onPress={() => onDismissUpdate(update.id)}
+                        >
+                          <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+                        </Pressable>
+                      </View>
+                    );
+                  })}
+                </ScrollView>
+              ) : null}
+            </View>
+          ) : null}
           {unreadReplies.length > 0 ? (
             <View style={styles.replies}>
               <Pressable

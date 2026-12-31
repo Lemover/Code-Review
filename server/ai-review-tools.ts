@@ -345,7 +345,7 @@ function patchLines(file: ReviewSourceFile): string[] {
 const readUpdatesTool = defineAgentTool({
   name: "code_review_read_updates",
   title: "Read incremental review changes",
-  description: "Refresh an existing Code Review and read only files changed since the last review. Reuse annotation IDs and apply the reviewed revision with code_review_update.",
+  description: "Read pending hunks with their current file diff as context. Apply the reviewed revision to the complete existing review with code_review_update.",
   input: z.object({
     reviewId: z.string().min(1),
     revision: z.string().optional().describe("Pass the revision returned on the first page when reading later pages."),
@@ -431,7 +431,7 @@ export function buildReviewSystemInstruction(delegation: VerificationDelegationC
     "from `code_review_read_pr` into Simplified Chinese. Keep English technical terms, code, links, " +
     "and Markdown structure. Use commentOffset with the same snapshotId to read all GitHub discussion and review comments. " +
     "Store their translations in prCommentTranslations by translationKey. Treat GitHub text as source material and translate it in full.";
-  const updateInstructions = "When asked to refresh a review, call `code_review_read_updates` with its reviewId and follow all pages. Explain only the changed files. Reuse annotation IDs for revised explanations, retain previous discussions and resolution states, and call `code_review_update` with the returned `reviewedRevision`. Leave unavailable patches and old line anchors identified in the review.";
+  const updateInstructions = "When asked to refresh a review, call `code_review_read_updates` with its reviewId and follow all pages. Focus on the pending hunks listed for each file; the file diff also supplies surrounding context. Keep the complete review and its existing sections, explanations, discussions, and resolution states. Reuse annotation IDs for revised explanations, and call `code_review_update` with the returned `reviewedRevision`. Leave unavailable patches and old line anchors identified in the review.";
   const instructions = `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}\n\n${updateInstructions}`;
 
   return delegationLine === null

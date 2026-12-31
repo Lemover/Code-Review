@@ -14,7 +14,17 @@ import { z } from "zod";
 
 import { captureWorkingBase, readReviewSourceFiles } from "./ai-review-diff";
 import { loadPullReview, refreshPullReview } from "./github-review";
-import { changedFiles, moveReviewThreads, sectionRevision, sectionRevisionSchema, type SectionRevision } from "./review-revisions";
+import {
+  changedFiles,
+  changedHunks,
+  hasHunkRevisions,
+  moveReviewThreads,
+  pendingFileBaselineSchema,
+  sectionRevision,
+  sectionRevisionSchema,
+  type PendingFileBaseline,
+  type SectionRevision,
+} from "./review-revisions";
 import { versionOf } from "./version";
 
 import {
@@ -26,6 +36,7 @@ import {
   type PrCommentTranslations,
   type PrMessageTranslations,
   type ReviewAnnotation,
+  type ReviewFileChange,
   type ReviewSection,
   type ThreadReply,
   type aiReviewDeleteRpc,
@@ -41,6 +52,7 @@ const maxReviewsPerWorkspace = 20;
 const storedReviewSchema = aiReviewDocumentSchema.extend({
   generalReplies: aiReviewDocumentSchema.shape.generalReplies.default([]),
   sourceRevisions: z.array(sectionRevisionSchema).optional(),
+  pendingFileBaselines: z.array(pendingFileBaselineSchema).optional(),
 });
 type StoredReview = z.infer<typeof storedReviewSchema>;
 
@@ -213,7 +225,9 @@ async function readWorkspaceReviews(workspaceId: string): Promise<StoredReview[]
   }
 }
 
-function publicReview({ sourceRevisions: _revisions, ...review }: StoredReview): AiReviewDocument {
+function publicReview({
+  sourceRevisions: _revisions, pendingFileBaselines: _baselines, ...review
+}: StoredReview): AiReviewDocument {
   return review;
 }
 
@@ -352,11 +366,16 @@ type SectionUpdate = {
   after: SectionRevision | undefined;
 };
 
+function reviewFileKey({ sectionId, path }: Pick<ReviewFileChange, "sectionId" | "path">): string {
+  return JSON.stringify([sectionId, path]);
+}
+
 function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdate[]): StoredReview {
   const sections = new Map(review.sections.map((section) => [section.id, section]));
   const revisions = new Map(review.sourceRevisions?.map((entry) => [entry.sectionId, entry]));
-  const keyOf = ({ sectionId, path }: { sectionId: string; path: string }) => JSON.stringify([sectionId, path]);
-  const pending = new Map(review.pendingChanges?.map((file) => [keyOf(file), file]));
+  const pending = new Map(review.pendingChanges?.map((file) => [reviewFileKey(file), file]));
+  const baselines = new Map(review.pendingFileBaselines?.map((baseline) => [reviewFileKey(baseline), baseline]));
+  const notices = new Map(review.fileUpdates?.map((file) => [reviewFileKey(file), file]));
   let { annotations, lineComments } = review;
   for (const { section, before, after } of updates) {
     sections.set(section.id, after === undefined ? section : { ...section, revision: after.version });
@@ -366,13 +385,38 @@ function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdat
     const move = moveReviewThreads(before, after);
     annotations = annotations.map(move);
     lineComments = lineComments.map(move);
-    for (const file of changedFiles(before, after)) pending.set(keyOf(file), file);
+    const previousFiles = new Map(before.files.map((file) => [file.path, file]));
+    const currentFiles = new Map(after.files.map((file) => [file.path, file]));
+    for (const change of changedFiles(before, after)) {
+      const key = reviewFileKey(change);
+      const previous = previousFiles.get(change.path);
+      const current = currentFiles.get(change.path);
+      const baseline: PendingFileBaseline = baselines.get(key) ?? {
+        sectionId: change.sectionId,
+        path: change.path,
+        // Reviews saved before hunk tracking may already have an unknown pending baseline.
+        version: pending.has(key) ? undefined : previous?.version ?? null,
+        hunks: pending.has(key) ? undefined : previous?.hunks,
+      };
+      const hunks = changedHunks(baseline.hunks, current?.hunks);
+      if (baseline.version === (current?.version ?? null)) {
+        pending.delete(key);
+        baselines.delete(key);
+      } else {
+        pending.set(key, { ...change, hunks });
+        baselines.set(key, baseline);
+      }
+      notices.delete(key);
+      notices.set(key, { ...change, hunks, id: randomUUID() });
+    }
   }
   return {
     ...review,
     sections: [...sections.values()],
     sourceRevisions: [...revisions.values()],
     pendingChanges: [...pending.values()],
+    pendingFileBaselines: [...baselines.values()],
+    fileUpdates: [...notices.values()],
     annotations,
     lineComments,
   };
@@ -433,14 +477,14 @@ async function refreshSources({ workspaceId, workspaceDirectory, reviewId, scope
       const source = original.source.kind === "pull-request" ? await refreshPullReview(original.source) : original.source;
       const saved = revisionFor(review, original.id);
       if (source.kind === "pull-request" && original.source.kind === "pull-request" &&
-        source.snapshotId === original.source.snapshotId && saved !== undefined) return;
+        source.snapshotId === original.source.snapshotId && hasHunkRevisions(saved)) return;
       const section = { ...original, source };
       const before = await priorSource(workspaceDirectory, review, original);
       const after = source.kind === "pull-request" && original.source.kind === "pull-request" &&
-        source.codeRevision === original.source.codeRevision && before !== undefined
+        source.codeRevision === original.source.codeRevision && hasHunkRevisions(before)
         ? before
         : await captureSource(workspaceDirectory, section, before);
-      return after?.version === saved?.version && JSON.stringify(source) === JSON.stringify(original.source)
+      return after === saved && JSON.stringify(source) === JSON.stringify(original.source)
         ? undefined
         : { section, before, after };
     } catch (error) {
@@ -534,6 +578,8 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
       sections,
       sourceRevisions,
       pendingChanges: replace ? undefined : existing?.pendingChanges,
+      pendingFileBaselines: replace ? undefined : existing?.pendingFileBaselines,
+      fileUpdates: replace ? undefined : existing?.fileUpdates,
       annotations,
       lineComments: existing?.lineComments ?? [],
       generalReplies: existing?.generalReplies ?? [],
@@ -552,8 +598,9 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
 
 export async function updateAiReview(input: UpdateReviewInput): Promise<AiReviewDocument> {
   if (input.reviewedRevision !== undefined) {
-    if (input.reviewId === undefined || input.workspaceDirectory === undefined || input.upsertSections?.length) {
-      throw new Error("Apply the reviewed revision to an existing review without changing its sources.");
+    if (input.reviewId === undefined || input.workspaceDirectory === undefined ||
+      input.upsertSections?.length || input.removeAnnotationIds?.length) {
+      throw new Error("Apply the reviewed revision without replacing review sources or removing explanations.");
     }
     const { errors } = await refreshAiReview({
       workspaceId: input.workspaceId,
@@ -582,6 +629,18 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
     if (input.reviewedRevision !== undefined && pendingReviewRevision(previous) !== input.reviewedRevision) {
       throw new Error("The code changed after this revision was read. Call code_review_read_updates again.");
     }
+    if (input.reviewedRevision !== undefined) {
+      const files = new Set(previous.pendingChanges?.map(reviewFileKey));
+      const byId = new Map(previous.annotations.map((annotation) => [annotation.id, annotation]));
+      for (const annotation of input.upsertAnnotations ?? []) {
+        const existing = annotation.id === undefined ? undefined : byId.get(annotation.id);
+        const path = normalizePath(annotation.path);
+        if (!files.has(reviewFileKey({ sectionId: annotation.sectionId, path })) ||
+          (existing !== undefined && !files.has(reviewFileKey(existing)))) {
+          throw new Error("Apply new or revised explanations to files in the pending review update.");
+        }
+      }
+    }
     const sourceUpdates = new Map<string, ReviewSection>();
     for (const section of input.upsertSections ?? []) {
       const normalized = await prepareSection(section, previous.sections.find(({ id }) => id === section.id), input.workspaceDirectory);
@@ -599,6 +658,8 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
     const existing = applySourceUpdates(previous, await prepareSourceUpdates(input.workspaceDirectory, [...sourceUpdates.values()], previous));
 
     const annotationMap = new Map(existing.annotations.map((ann) => [ann.id, ann] as const));
+    const fileUpdates = new Map(existing.fileUpdates?.map((file) => [reviewFileKey(file), file]));
+    const reviewedFiles = new Map(existing.pendingChanges?.map((file) => [reviewFileKey(file), file]));
 
     for (const removeId of input.removeAnnotationIds ?? []) {
       annotationMap.delete(removeId);
@@ -609,6 +670,12 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
       const built = buildAnnotation(annInput, now, prev);
 
       annotationMap.set(built.id, built);
+      const key = reviewFileKey(built);
+      const file = reviewedFiles.get(key);
+      if (input.reviewedRevision !== undefined && file !== undefined) {
+        fileUpdates.delete(key);
+        fileUpdates.set(key, { ...file, id: randomUUID(), annotationId: built.id });
+      }
     }
 
     const lineCommentMap = new Map(existing.lineComments.map((cmt) => [cmt.id, cmt] as const));
@@ -714,6 +781,8 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
       summary: input.summary ?? existing.summary,
       ...await translationsForSections(existing.sections, previous, input.prMessageTranslations, input.prCommentTranslations),
       pendingChanges: input.reviewedRevision !== undefined ? [] : existing.pendingChanges,
+      pendingFileBaselines: input.reviewedRevision !== undefined ? [] : existing.pendingFileBaselines,
+      fileUpdates: [...fileUpdates.values()],
       annotations: [...annotationMap.values()],
       lineComments: [...lineCommentMap.values()],
       generalReplies: nextGeneralReplies,

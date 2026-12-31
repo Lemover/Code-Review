@@ -23,6 +23,7 @@ import {
   type PrComment,
   type PrCommentTranslations,
   type ReviewAnnotation,
+  type ReviewHunkLocation,
   type ReviewSection,
   type SectionFileDiff,
   type SectionGitTarget,
@@ -101,6 +102,11 @@ export interface ScrollRequest {
   path: string;
   nonce: number;
   replyId?: string | undefined;
+  updateHunk?: ReviewHunkLocation | null | undefined;
+}
+
+function diffAnchor(path: string, hunkIndex?: number): string {
+  return `diff:${JSON.stringify([path, hunkIndex])}`;
 }
 
 export interface SectionDiffViewProps {
@@ -1188,6 +1194,7 @@ function FileCard({
   return (
     <View
       ref={setFileNode}
+      nativeID={scrollContainerId === null ? undefined : `${scrollContainerId}__${diffAnchor(file.path)}`}
       style={styles.card}
       onLayout={({ nativeEvent: { layout: box } }) => {
         onLayoutFile(file.path, box.y);
@@ -1343,11 +1350,15 @@ function FileCard({
           ) : (
             file.hunks.map((hunk, hunkIndex) => {
               const bucket = layout.byHunk.get(hunkIndex);
+              const anchor = diffAnchor(file.path, hunkIndex);
 
               return (
                 <Fragment key={`${file.path}:hunk:${String(hunk.oldStart)}:${String(hunk.newStart)}:${String(hunkIndex)}`}>
                   {renderGap(hunkIndex)}
-                  <View onLayout={({ nativeEvent: { layout: box } }) => {
+                  <View
+                    nativeID={scrollContainerId === null ? undefined : `${scrollContainerId}__${anchor}`}
+                    onLayout={({ nativeEvent: { layout: box } }) => {
+                    onLayoutAnchor(anchor, file.path, box.y);
                     for (const ann of bucket?.annotations ?? []) {
                       onLayoutAnchor(`ann:${ann.id}`, file.path, box.y);
                     }
@@ -1746,27 +1757,43 @@ export function SectionDiffView({
     (target: ScrollRequest): boolean => {
       const replyKey =
         Platform.OS === "web" && target.replyId !== undefined ? `reply:${target.replyId}` : null;
-      if (
-        scrollElementToTopInContainer(`${mainScrollId}__${replyKey ?? target.key}`, 16, mainScrollId)
-      ) {
+      const fileAnchor = diffAnchor(target.path);
+      let key = replyKey ?? target.key;
+      if (target.updateHunk !== undefined) {
+        if (diffQuery.data === undefined) return false;
+        const file = diffQuery.data.files.find(({ path }) => path === target.path);
+        const location = target.updateHunk;
+        key = fileAnchor;
+        if (location !== null && file !== undefined && !("error" in file)) {
+          if (file.collapsed !== undefined) return false;
+          const { side, line } = location;
+          const hunk = hunkSpansOf(file.hunks).find(({ index, oldStart, oldEnd, newStart, newEnd }) =>
+            line >= (side === "old" ? oldStart : newStart) && line <= (side === "old" ? oldEnd : newEnd) &&
+            file.hunks[index]?.lines.some(({ kind }) => kind !== (side === "old" ? "added" : "removed")),
+          );
+          if (hunk !== undefined) key = diffAnchor(target.path, hunk.index);
+        }
+      }
+      if (scrollElementToTopInContainer(`${mainScrollId}__${key}`, 16, mainScrollId)) {
         return true;
       }
       if (replyKey !== null) return false;
 
       const fileY = fileOffsetsRef.current.get(target.path);
-      const anchor = anchorOffsetsRef.current.get(target.key);
+      const anchor = anchorOffsetsRef.current.get(key);
 
-      if (fileY === undefined || anchor === undefined || anchor.path !== target.path) {
+      const offset = key === fileAnchor ? 0 : anchor?.path === target.path ? anchor.yInFile : undefined;
+      if (fileY === undefined || offset === undefined) {
         return false;
       }
 
-      const y = fileY + anchor.yInFile;
+      const y = fileY + offset;
 
       mainScrollRef.current?.scrollTo({ y: Math.max(0, y - 16), animated: false });
 
       return true;
     },
-    [mainScrollId],
+    [diffQuery.data, mainScrollId],
   );
 
   const handleLayoutFile = useCallback(
@@ -1790,7 +1817,7 @@ export function SectionDiffView({
 
       if (
         pendingScroll !== null &&
-        pendingScroll.key === anchorKey &&
+        (pendingScroll.key === anchorKey || (pendingScroll.updateHunk !== undefined && pendingScroll.path === path)) &&
         tryScrollToAnchor(pendingScroll)
       ) {
         setPendingScroll(null);
@@ -1891,6 +1918,8 @@ export function SectionDiffView({
   const pendingFiles = useMemo(() => new Set(
     review.pendingChanges?.filter(({ sectionId }) => sectionId === section.id).map(({ path }) => path),
   ), [review.pendingChanges, section.id]);
+  const selectedRemovedFile = review.fileUpdates?.find(({ sectionId, path, removed }) =>
+    removed && sectionId === section.id && path === selectedFile)?.path;
 
   // Combine git-diff files with any annotated files (when filtering by a single commit, show
   // strictly the files touched by that commit).
@@ -1904,7 +1933,9 @@ export function SectionDiffView({
     const seen = new Set(raw.map((f) => f.path));
     const extra: SectionFileDiff[] = [];
 
-    for (const path of new Set([...annotationsByFile.keys(), ...commentsByFile.keys(), ...prCommentsByFile.keys(), ...pendingFiles])) {
+    const discussedPaths = new Set([...annotationsByFile.keys(), ...commentsByFile.keys(), ...prCommentsByFile.keys(), ...pendingFiles]);
+    if (selectedRemovedFile !== undefined) discussedPaths.add(selectedRemovedFile);
+    for (const path of discussedPaths) {
       if (!seen.has(path)) {
         seen.add(path);
         extra.push({
@@ -1921,7 +1952,7 @@ export function SectionDiffView({
     }
 
     return [...raw, ...extra].toSorted((a, b) => compareGitHubDiffPath(a.path, b.path));
-  }, [diffQuery.data?.files, annotationsByFile, commentsByFile, prCommentsByFile, pendingFiles, selectedCommitHash]);
+  }, [diffQuery.data?.files, annotationsByFile, commentsByFile, prCommentsByFile, pendingFiles, selectedCommitHash, selectedRemovedFile]);
 
   // Only mark a file's discussion as unread in commit mode when it overlaps the displayed hunks.
   const commitMatched = useMemo(() => {

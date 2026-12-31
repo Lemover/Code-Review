@@ -145,8 +145,25 @@ export const prCommentSchema = z.object({
 
 export type PrComment = z.infer<typeof prCommentSchema>;
 
-const reviewFileChange = z.object({ sectionId: z.string(), path: z.string(), removed: z.boolean() });
+export const reviewHunkLocationSchema = z.object({
+  side: z.enum(["old", "new"]),
+  line: positiveLine,
+});
+export type ReviewHunkLocation = z.infer<typeof reviewHunkLocationSchema>;
+
+const reviewFileChange = z.object({
+  sectionId: z.string(),
+  path: z.string(),
+  removed: z.boolean(),
+  hunks: z.array(reviewHunkLocationSchema).optional(),
+});
 export type ReviewFileChange = z.infer<typeof reviewFileChange>;
+
+const reviewFileUpdate = reviewFileChange.extend({
+  id: z.string().min(1),
+  annotationId: z.string().min(1).optional(),
+});
+export type ReviewFileUpdate = z.infer<typeof reviewFileUpdate>;
 
 export const aiReviewDocumentSchema = z.object({
   id: z.string().min(1),
@@ -158,6 +175,7 @@ export const aiReviewDocumentSchema = z.object({
   prMessageTranslations: prMessageTranslationsSchema.optional(),
   prCommentTranslations: prCommentTranslationsSchema.optional(),
   pendingChanges: z.array(reviewFileChange).optional(),
+  fileUpdates: z.array(reviewFileUpdate).optional(),
   sections: z.array(reviewSectionSchema),
   annotations: z.array(reviewAnnotationSchema),
   lineComments: z.array(lineCommentSchema),
