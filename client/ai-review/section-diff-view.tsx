@@ -24,6 +24,7 @@ import {
   type PrCommentTranslations,
   type ReviewAnnotation,
   type ReviewHunkLocation,
+  type ReviewLineRange,
   type ReviewSearchHit,
   type ReviewSection,
   type SectionFileDiff,
@@ -268,6 +269,7 @@ function HunkBlock({
   hunk,
   hunkIndex,
   searchLine,
+  conflictRanges,
   sideBySide,
   showBeside,
   rightRailWidth,
@@ -306,6 +308,7 @@ function HunkBlock({
   hunk: Hunk;
   hunkIndex: number;
   searchLine?: SearchLineSelection | undefined;
+  conflictRanges?: readonly ReviewLineRange[] | undefined;
   sideBySide: boolean;
   showBeside: boolean;
   rightRailWidth: number;
@@ -488,6 +491,15 @@ function HunkBlock({
     }
 
     return undefined;
+  }
+
+  const conflictColor = tintOf(processColor(theme.colors.statusWarning), 0.2);
+  function isConflictLine(line: NumberedLine, side?: ReviewLineRange["side"]): boolean {
+    return conflictRanges?.some((range) => {
+      if (side !== undefined && side !== range.side) return false;
+      const number = lineNumberOnSide(line, range.side);
+      return number !== undefined && number >= range.startLine && number <= range.endLine;
+    }) === true;
   }
 
   function renderAnnotationCards(
@@ -683,6 +695,7 @@ function HunkBlock({
                         }
                         styles={diffStyles}
                         githubStyle
+                        backgroundColor={isConflictLine(shown.line, side) ? conflictColor : undefined}
                       />
                     )}
                   </View>
@@ -779,6 +792,7 @@ function HunkBlock({
                 }
                 styles={diffStyles}
                 githubStyle
+                backgroundColor={isConflictLine(line) ? conflictColor : undefined}
               />
             </View>,
             ...(composerNode !== null ? [<View key={`${lKey}:cmp`}>{composerNode}</View>] : []),
@@ -787,13 +801,14 @@ function HunkBlock({
         });
 
   const hasRightItems = hunkAnnotations.length > 0 || hunkComments.length > 0;
+  const hasConflict = lines.some((line) => isConflictLine(line));
 
   return (
     <View style={styles.wrap}>
-      <View style={styles.hunkHeader}>
+      <View style={[styles.hunkHeader, hasConflict && { backgroundColor: conflictColor }]}>
         <Text style={styles.hunkHeaderText}>
           @@ -{String(hunk.oldStart)},{String(oldCount)} +{String(hunk.newStart)},{String(newCount)}{" "}
-          @@
+          @@{hasConflict ? "  Rebase conflict" : ""}
         </Text>
       </View>
       {showBeside ? (
@@ -865,6 +880,7 @@ function FileCard({
   prComments,
   prCommentTranslations,
   needsReview,
+  conflictRanges,
   onlyMatchedAnnotations = false,
   sideBySide,
   showBeside,
@@ -914,6 +930,7 @@ function FileCard({
   prComments: readonly PrComment[];
   prCommentTranslations: PrCommentTranslations | undefined;
   needsReview: boolean;
+  conflictRanges?: readonly ReviewLineRange[] | undefined;
   onlyMatchedAnnotations?: boolean | undefined;
   sideBySide: boolean;
   showBeside: boolean;
@@ -1241,7 +1258,8 @@ function FileCard({
     >
       <Pressable
         accessibilityRole="button"
-        style={styles.header}
+        style={[styles.header, conflictRanges !== undefined &&
+          { backgroundColor: tintOf(processColor(theme.colors.statusWarning), 0.18) }]}
         onPress={() => {
           if (!collapsed && hasAnyUnread) {
             onFileViewed();
@@ -1262,6 +1280,7 @@ function FileCard({
             : file.path}
         </Text>
         <View style={styles.spacer} />
+        {conflictRanges !== undefined ? <Text style={styles.pathText}>Rebase conflict</Text> : null}
         {needsReview ? <Text style={styles.diffUpdatedText}>Needs review</Text> : null}
         {hasDiffUpdate ? (
           <Pressable
@@ -1411,6 +1430,7 @@ function FileCard({
                     path={file.path}
                     hunk={hunk}
                     hunkIndex={hunkIndex}
+                    conflictRanges={conflictRanges}
                     searchLine={searchLine?.hit.hunkIndex === hunkIndex && searchLine.hit.version === file.version
                       ? searchLine : undefined}
                     sideBySide={sideBySide}
@@ -1691,11 +1711,11 @@ export function SectionDiffView({
   const selectedCommitIndex =
     selectedCommit !== undefined ? commits.findIndex((c) => c.hash === selectedCommit.hash) : -1;
   useEffect(() => {
-    if (section.source.kind === "pull-request" && selectedCommitHash !== null &&
+    if ((section.source.kind === "pull-request" || review.rebaseConflicts !== undefined) && selectedCommitHash !== null &&
       commitsQuery.data !== undefined && commitsQuery.data.error === undefined && selectedCommit === undefined) {
       setSelectedCommitHash(null);
     }
-  }, [section.source.kind, selectedCommitHash, commitsQuery.data, selectedCommit, setSelectedCommitHash]);
+  }, [section.source.kind, review.rebaseConflicts, selectedCommitHash, commitsQuery.data, selectedCommit, setSelectedCommitHash]);
 
   const diffQuery = useQuery({
     queryKey: [
@@ -1985,6 +2005,11 @@ export function SectionDiffView({
   const pendingFiles = useMemo(() => new Set(
     review.pendingChanges?.filter(({ sectionId }) => sectionId === section.id).map(({ path }) => path),
   ), [review.pendingChanges, section.id]);
+  const conflictsByFile = useMemo(() => new Map(
+    selectedCommitHash === null && gitOverride === undefined
+      ? review.rebaseConflicts?.filter(({ sectionId }) => sectionId === section.id).map(({ path, ranges }) => [path, ranges] as const)
+      : undefined,
+  ), [review.rebaseConflicts, section.id, selectedCommitHash, gitOverride]);
   const selectedRemovedFile = review.fileUpdates?.find(({ sectionId, path, removed }) =>
     removed && sectionId === section.id && path === selectedFile)?.path;
 
@@ -2000,7 +2025,7 @@ export function SectionDiffView({
     const seen = new Set(raw.map((f) => f.path));
     const extra: SectionFileDiff[] = [];
 
-    const discussedPaths = new Set([...annotationsByFile.keys(), ...commentsByFile.keys(), ...prCommentsByFile.keys(), ...pendingFiles]);
+    const discussedPaths = new Set([...annotationsByFile.keys(), ...commentsByFile.keys(), ...prCommentsByFile.keys(), ...pendingFiles, ...conflictsByFile.keys()]);
     if (selectedRemovedFile !== undefined) discussedPaths.add(selectedRemovedFile);
     for (const path of discussedPaths) {
       if (!seen.has(path)) {
@@ -2019,7 +2044,7 @@ export function SectionDiffView({
     }
 
     return [...raw, ...extra].toSorted((a, b) => compareGitHubDiffPath(a.path, b.path));
-  }, [diffQuery.data?.files, annotationsByFile, commentsByFile, prCommentsByFile, pendingFiles, selectedCommitHash, selectedRemovedFile]);
+  }, [diffQuery.data?.files, annotationsByFile, commentsByFile, prCommentsByFile, pendingFiles, conflictsByFile, selectedCommitHash, selectedRemovedFile]);
 
   // Only mark a file's discussion as unread in commit mode when it overlaps the displayed hunks.
   const commitMatched = useMemo(() => {
@@ -2610,8 +2635,9 @@ export function SectionDiffView({
                     const hasDiffUpdate =
                       selectedCommitHash === null && unreadDiffPaths.has(file.path);
                     const hasAnyUnread = fileHasUnreadUpdate(file.path);
+                    const conflictRanges = conflictsByFile.get(file.path);
                     const isQuietFile =
-                      fileAnns.length === 0 && fileCmts.length === 0 && githubComments.length === 0 && !hasDiffUpdate && !needsReview;
+                      fileAnns.length === 0 && fileCmts.length === 0 && githubComments.length === 0 && !hasDiffUpdate && !needsReview && conflictRanges === undefined;
 
                     return (
                       <FileCard
@@ -2628,6 +2654,7 @@ export function SectionDiffView({
                         prComments={githubComments}
                         prCommentTranslations={review.prCommentTranslations}
                         needsReview={needsReview}
+                        conflictRanges={conflictRanges}
                         onlyMatchedAnnotations={selectedCommitHash !== null}
                         sideBySide={sideBySide}
                         showBeside={showBeside}

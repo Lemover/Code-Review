@@ -51,6 +51,7 @@ const commandOptions = {
   "diff-tree": ["-r", "-z", "--find-renames"],
   "rev-list": [],
   "merge-base": [],
+  rebase: [],
   remote: [],
   // Stryker disable next-line ArrayDeclaration: what follows its options are patterns, any of which a ref matches, so one more matches no fewer.
   "for-each-ref": [],
@@ -116,7 +117,7 @@ const readsPaths = new Set<keyof typeof commandOptions>(["add", "reset", "restor
 
 // Commands that take no paths: `git config` reads a `--` after its options as a value to look for,
 // and `git update-index --index-info` takes nothing after it.
-const takesNoPaths = new Set<keyof typeof commandOptions>(["config", "update-index"]);
+const takesNoPaths = new Set<keyof typeof commandOptions>(["config", "update-index", "rebase"]);
 
 // Commands that take no pathspec that leaves files out, and list a directory a path names rather
 // than the files in it.
@@ -253,6 +254,7 @@ export async function git(
         GIT_INDEX_FILE: index,
         GIT_LITERAL_PATHSPECS: undefined,
         GIT_ICASE_PATHSPECS: undefined,
+        ...(command === "rebase" ? { GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true" } : {}),
         ...(command === "fetch" ? fetching : reading),
       },
       // In a session of its own, ssh, which a URL can be one for as the config's `insteadOf` has it,

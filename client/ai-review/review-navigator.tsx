@@ -51,6 +51,7 @@ interface NavigationFile extends ReviewFile {
   unread: boolean;
   pending: boolean;
   needsReview: boolean;
+  rebaseConflict: boolean;
   pendingHunks: number;
   githubComments: number;
 }
@@ -174,6 +175,8 @@ export function ReviewNavigator({
     const inCommit = selection?.scope === commitScope(section, gitOverrides[section.id]);
     const pendingChanges = inCommit ? [] : (review.pendingChanges ?? []).filter(({ sectionId }) => sectionId === section.id);
     const pendingByPath = new Map(pendingChanges.map((change) => [change.path, change]));
+    const conflicts = new Set(inCommit || gitOverrides[section.id] !== undefined ? [] :
+      review.rebaseConflicts?.filter(({ sectionId }) => sectionId === section.id).map(({ path }) => path));
     const remote = prComments.get(section.id) ?? [];
     const sectionFiles = new Map((data?.files ?? []).map((file): [string, ReviewFile] => [file.path, file]));
     const sectionAnnotations = review.annotations.filter((ann) => ann.sectionId === section.id &&
@@ -181,6 +184,7 @@ export function ReviewNavigator({
         drafts.some(({ annotationId }) => annotationId === ann.id)));
     const historical = inCommit ? [] : [
       ...pendingChanges.map(({ path }) => path),
+      ...conflicts,
       ...sectionAnnotations.filter((ann) => ann.outdated === true).map(({ path }) => path),
       ...review.lineComments.filter((comment) => comment.sectionId === section.id && comment.outdated === true).map(({ path }) => path),
       ...remote.flatMap(({ path }) => path === undefined ? [] : [path]),
@@ -217,6 +221,7 @@ export function ReviewNavigator({
           comments.some(isLineCommentAwaitingReply) ||
           drafts.some((draft) => draft.sectionId === section.id && draft.path === file.path),
         needsReview: pendingByPath.has(file.path),
+        rebaseConflict: conflicts.has(file.path),
         pendingHunks: pendingByPath.get(file.path)?.hunks?.length ?? 0,
         githubComments: remote.filter(({ path }) => path === file.path).length,
       });
@@ -352,6 +357,8 @@ export function ReviewNavigator({
   function signals(file: NavigationFile): ReactElement {
     return (
       <>
+        {file.rebaseConflict ? <Text accessibilityLabel="Rebase conflict"
+          style={[styles.badge, { color: theme.colors.statusWarning }]}>Conflict</Text> : null}
         {file.pendingHunks > 0 ? (
           <Text
             accessibilityLabel={`${file.pendingHunks} ${file.pendingHunks === 1 ? "hunk" : "hunks"} pending review`}

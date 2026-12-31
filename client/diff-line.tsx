@@ -54,6 +54,7 @@ function SegmentText({
 interface DiffLineProps extends LineContent {
   styles: Styles;
   githubStyle?: boolean | undefined;
+  backgroundColor?: string | undefined;
 }
 
 interface LineSegmentsProps extends TextContent {
@@ -157,6 +158,7 @@ function Line({
   onComment,
   styles,
   githubStyle = false,
+  backgroundColor,
 }: DiffLineProps): ReactElement {
   const numbers = numbersOf(line, side);
   const fonts = useContext(FontSizesContext);
@@ -183,7 +185,7 @@ function Line({
         : styles.githubContextSign;
 
   const row = (
-    <View dataSet={paseoMonospace} style={[styles.line, rowKindStyle]} {...pointer}>
+    <View dataSet={paseoMonospace} style={[styles.line, rowKindStyle, backgroundColor && { backgroundColor }]} {...pointer}>
       {numbers.map(({ side: version, number }, idx) => (
         <Text
           key={version}
@@ -247,5 +249,6 @@ export const DiffLine = memo(
   (before, after) =>
     before.styles === after.styles &&
     before.githubStyle === after.githubStyle &&
+    before.backgroundColor === after.backgroundColor &&
     lineAsBefore(before, after),
 );

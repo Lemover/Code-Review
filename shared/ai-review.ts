@@ -175,6 +175,13 @@ const reviewFileUpdate = reviewFileChange.extend({
 });
 export type ReviewFileUpdate = z.infer<typeof reviewFileUpdate>;
 
+export const reviewRebaseConflictSchema = z.object({
+  sectionId: z.string(),
+  path: z.string(),
+  ranges: z.array(reviewLineRangeSchema),
+});
+export type ReviewRebaseConflict = z.infer<typeof reviewRebaseConflictSchema>;
+
 export const aiReviewDocumentSchema = z.object({
   id: z.string().min(1),
   workspaceId: z.string().min(1),
@@ -186,6 +193,8 @@ export const aiReviewDocumentSchema = z.object({
   prCommentTranslations: prCommentTranslationsSchema.optional(),
   pendingChanges: z.array(reviewFileChange).optional(),
   fileUpdates: z.array(reviewFileUpdate).optional(),
+  rebaseInProgress: z.boolean().optional(),
+  rebaseConflicts: z.array(reviewRebaseConflictSchema).optional(),
   sections: z.array(reviewSectionSchema),
   annotations: z.array(reviewAnnotationSchema),
   lineComments: z.array(lineCommentSchema),
@@ -236,6 +245,12 @@ export const aiReviewListRpc = defineRpc({
   name: "ai-review.list",
   input: z.object({ workspaceId: z.string().min(1) }),
   output: z.object({ reviews: z.array(aiReviewDocumentSchema) }),
+});
+
+export const aiReviewEnableRpc = defineRpc({
+  name: "ai-review.enable",
+  input: z.object({ workspaceId: z.string().min(1), agentId: z.string().min(1) }),
+  output: z.enum(["enabled", "busy"]),
 });
 
 export const aiReviewRefreshRpc = defineRpc({

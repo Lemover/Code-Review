@@ -4,7 +4,7 @@
   "icon": "assets/icon.png",
   "description": "AI code review for local Git, unified patches, and GitHub pull requests.",
   "requirements": {
-    "paseo": ">=0.20.0"
+    "paseo": ">=0.22.0"
   },
   "build": [
     [

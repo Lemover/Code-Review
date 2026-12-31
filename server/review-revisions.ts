@@ -14,7 +14,7 @@ import { versionOf } from "./version";
 
 const numberedAnchor = z.tuple([z.int().positive(), z.string()]);
 const lineSpan = z.object({ start: z.int().nonnegative(), count: z.int().nonnegative() });
-const changeRun = z.object({ old: lineSpan, new: lineSpan });
+const changeRun = z.object({ old: lineSpan, new: lineSpan, hunkIndex: z.int().nonnegative().optional(), hash: z.string().optional() });
 const reviewHunk = reviewHunkLocationSchema.extend({ hash: z.string(), oldLine: z.int().nonnegative() });
 const reviewedFileContents = z.object({
   version: z.string().nullable().optional(),
@@ -27,7 +27,9 @@ type ChangeRun = z.infer<typeof changeRun>;
 const fileRevision = z.object({
   path: z.string(),
   previousPath: z.string().optional(),
+  worktreePath: z.string().optional(),
   version: z.string(),
+  structure: z.string().optional(),
   old: z.array(numberedAnchor),
   new: z.array(numberedAnchor),
   hunks: z.array(reviewHunk).optional(),
@@ -83,14 +85,16 @@ function anchorsOf(file: ReviewSourceFile): FileRevision {
       const change = hunk.lines.slice(start, index);
       const removed = change.filter(({ kind }) => kind === "removed").length;
       const added = change.length - removed;
+      const changeHash = versionOf(JSON.stringify(change));
       // In a zero-count hunk the header points to the line before the insertion or deletion.
       // Other cursors point to the next line on their side.
       changes.push({
         old: { start: oldLine - Number(hasOldLines), count: removed },
         new: { start: newLine - Number(hasNewLines), count: added },
+        hunkIndex: hunks.length,
+        hash: changeHash,
       });
       // A deleted line describes its replacement as well as its old text.
-      const changeHash = versionOf(JSON.stringify(change));
       location ??= change.some((line) => line.kind === "added")
         ? { side: "new", line: newLine, oldLine }
         : { side: "old", line: oldLine, oldLine };
@@ -106,6 +110,8 @@ function anchorsOf(file: ReviewSourceFile): FileRevision {
   }
   return {
     path: file.path, previousPath: file.previousPath, version: file.version,
+    worktreePath: file.worktreePath,
+    structure: file.structure,
     old, new: next, hunks, changes: file.hunks === undefined ? null : changes,
     baseVersion: file.baseVersion, baseLines: file.baseVersion === undefined ? baseLines : undefined,
   };
@@ -129,7 +135,9 @@ export function sectionRevision(
   const cached = new Map(previous?.files.map((file) => [file.path, file]));
   const revisions = files.map((file) => {
     const prior = cached.get(file.path);
-    return prior?.version === file.version && prior.baseVersion === file.baseVersion && prior.changes !== undefined
+    return prior?.version === file.version && prior.baseVersion === file.baseVersion && prior.structure === file.structure &&
+      prior.worktreePath === file.worktreePath &&
+      prior.changes !== undefined && prior.changes?.every(({ hash }) => hash !== undefined) !== false
       ? prior : anchorsOf(file);
   });
   return previous?.version === version && revisions.every((file) => file === cached.get(file.path))
@@ -174,6 +182,14 @@ export function changedFiles(previous: SectionRevision, next: SectionRevision): 
     ...previous.files.filter(({ path }) => !newPaths.has(path))
       .map(({ path }) => ({ sectionId: next.sectionId, path, removed: true })),
   ];
+}
+
+export function sameRebasedChanges(before: FileRevision | undefined, after: FileRevision | undefined): boolean {
+  if (before?.structure === undefined || before.structure !== after?.structure || !before.changes?.length ||
+    before.changes.length !== after.changes?.length) return false;
+  const prior = before.changes.map(({ hash }) => hash).sort();
+  const current = after.changes.map(({ hash }) => hash).sort();
+  return prior.every((hash, index) => hash !== undefined && hash === current[index]);
 }
 
 function matchingStarts(lines: readonly NumberedAnchor[], pattern: readonly NumberedAnchor[]): number[] {
@@ -236,6 +252,22 @@ function overlapsBase(a: LineSpan, b: LineSpan): boolean {
 
 function intersects(span: LineSpan, startLine: number, endLine: number): boolean {
   return span.count > 0 && span.start < endLine && span.start + span.count >= startLine;
+}
+
+export function rebaseConflictRanges(file: FileRevision | undefined, ranges: readonly ReviewLineRange[]): ReviewLineRange[] {
+  return [...ranges, ...(file?.changes ?? []).flatMap(({ old, new: next }) =>
+    old.count > 0 && ranges.some(({ side, startLine, endLine }) => side === "new" && intersects(next, startLine, endLine))
+      ? [{ side: "old" as const, startLine: old.start + 1, endLine: old.start + old.count }]
+      : [],
+  )];
+}
+
+export function hunksForRanges(file: FileRevision | undefined, ranges: readonly ReviewLineRange[]): ReviewHunkLocation[] {
+  const matched = new Set((file?.changes ?? []).flatMap((change) =>
+    change.hunkIndex !== undefined && ranges.some(({ side, startLine, endLine }) => intersects(change[side], startLine, endLine))
+      ? [change.hunkIndex] : [],
+  ));
+  return (file?.hunks ?? []).flatMap(({ side, line }, index) => matched.has(index) ? [{ side, line }] : []);
 }
 
 function replacementFor(
@@ -305,7 +337,24 @@ export function rangesOverlap(
   }) ?? false;
 }
 
-export function moveReviewThreads(previous: SectionRevision, next: SectionRevision) {
+export type ReviewLineMapper = (startLine: number, endLine: number) => number | undefined;
+export type ReviewLineMappers = ReadonlyMap<string, Record<ReviewLineRange["side"], ReviewLineMapper>>;
+
+function anchorMatchesAt(
+  before: readonly NumberedAnchor[], after: readonly NumberedAnchor[], start: number, end: number, nextStart: number,
+): boolean {
+  const first = before.findIndex(([line]) => line === start);
+  const next = after.findIndex(([line]) => line === nextStart);
+  if (first === -1 || next === -1) return false;
+  for (let offset = 0; offset <= end - start; offset += 1) {
+    const original = before[first + offset];
+    const mapped = after[next + offset];
+    if (original?.[0] !== start + offset || mapped?.[0] !== nextStart + offset || original[1] !== mapped[1]) return false;
+  }
+  return true;
+}
+
+export function moveReviewThreads(previous: SectionRevision, next: SectionRevision, mappers?: ReviewLineMappers) {
   const oldFiles = new Map(previous.files.map((file) => [file.path, file]));
   const newFiles = new Map(next.files.map((file) => [file.path, file]));
   const pathsByOriginal = new Map<string, FileRevision[]>();
@@ -339,7 +388,10 @@ export function moveReviewThreads(previous: SectionRevision, next: SectionRevisi
     });
     if (anchor === undefined) return { ...item, path: nextFile.path, outdated: true };
     const { side, startLine, endLine } = anchor;
-    const relocated = relocate(old[side], nextFile[side], startLine, endLine);
+    const mapped = old === oldFiles.get(item.path) && nextFile.path === item.path
+      ? mappers?.get(item.path)?.[side](startLine, endLine) : undefined;
+    const relocated = mapped !== undefined && anchorMatchesAt(old[side], nextFile[side], startLine, endLine, mapped)
+      ? mapped : relocate(old[side], nextFile[side], startLine, endLine);
     if (relocated !== undefined) {
       const range = { side, startLine: relocated, endLine: relocated + endLine - startLine };
       return item.outdated === true

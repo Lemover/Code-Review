@@ -12,20 +12,37 @@ import type {
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 
-import { captureWorkingBase, readReviewSourceFiles } from "./ai-review-diff";
+import { captureWorkingBase, liveReviewWorktree, readReviewSourceFiles, reviewPathOf, reviewRebaseInProgress } from "./ai-review-diff";
 import { loadPullReview, refreshPullReview } from "./github-review";
+import { git } from "./git";
+import {
+  activeRebaseSchema,
+  finalRebaseConflicts,
+  rebaseIdentity,
+  recordConflictStop,
+  resolvedConflicts,
+  resolveRebaseCommit,
+  unchangedLineMapper,
+  unmergedPaths,
+  type ActiveRebase,
+} from "./review-rebase";
 import {
   annotationAnchorSchema,
   archiveAnnotation,
   changedFiles,
   changedHunks,
   hasHunkRevisions,
+  hunksForRanges,
   moveReviewThreads,
   pendingFileBaselineSchema,
   rangesOverlap,
+  rebaseConflictRanges,
+  sameRebasedChanges,
   sectionRevision,
   sectionRevisionSchema,
   type PendingFileBaseline,
+  type ReviewLineMapper,
+  type ReviewLineMappers,
   type SectionRevision,
 } from "./review-revisions";
 import { versionOf } from "./version";
@@ -40,6 +57,7 @@ import {
   type PrMessageTranslations,
   type ReviewAnnotation,
   type ReviewFileChange,
+  type ReviewRebaseConflict,
   type ReviewSection,
   type ThreadReply,
   type aiReviewDeleteRpc,
@@ -56,6 +74,7 @@ const storedReviewSchema = aiReviewDocumentSchema.extend({
   generalReplies: aiReviewDocumentSchema.shape.generalReplies.default([]),
   sourceRevisions: z.array(sectionRevisionSchema).optional(),
   pendingFileBaselines: z.array(pendingFileBaselineSchema).optional(),
+  activeRebase: activeRebaseSchema.optional(),
 });
 type StoredReview = z.infer<typeof storedReviewSchema>;
 
@@ -230,9 +249,22 @@ async function readWorkspaceReviews(workspaceId: string): Promise<StoredReview[]
 }
 
 function publicReview({
-  sourceRevisions: _revisions, pendingFileBaselines: _baselines, ...review
+  sourceRevisions: _revisions, pendingFileBaselines: _baselines, activeRebase, ...review
 }: StoredReview): AiReviewDocument {
-  return review;
+  if (activeRebase === undefined) return review;
+  const rebaseSections = new Map(activeRebase.sections.map((scope) => [scope.id, scope]));
+  const displayedConflicts = review.rebaseConflicts?.filter(({ sectionId }) => !rebaseSections.has(sectionId)) ?? [];
+  const paths = new Set([...activeRebase.resolutions.map(({ path }) => path), ...(activeRebase.stopped?.paths ?? [])]);
+  const sections = review.sections.map((section): ReviewSection => {
+    const scope = rebaseSections.get(section.id);
+    if (scope === undefined) return section;
+    for (const path of paths) {
+      const displayPath = reviewPathOf(section, scope.prefix, path);
+      if (displayPath !== undefined) displayedConflicts.push({ sectionId: section.id, path: displayPath, ranges: [] });
+    }
+    return { ...section, source: { kind: "range", from: scope.base, to: activeRebase.originalHead } };
+  });
+  return { ...review, sections, rebaseInProgress: true, rebaseConflicts: displayedConflicts };
 }
 
 async function writeWorkspaceReviews(
@@ -368,6 +400,7 @@ type SectionUpdate = {
   section: ReviewSection;
   before: SectionRevision | undefined;
   after: SectionRevision | undefined;
+  rebase?: { conflicts: readonly ReviewRebaseConflict[]; mappers: ReviewLineMappers };
 };
 
 function reviewFileKey({ sectionId, path }: Pick<ReviewFileChange, "sectionId" | "path">): string {
@@ -408,13 +441,14 @@ function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdat
   const pending = new Map(review.pendingChanges?.map((file) => [reviewFileKey(file), file]));
   const baselines = new Map(review.pendingFileBaselines?.map((baseline) => [reviewFileKey(baseline), baseline]));
   const notices = new Map(review.fileUpdates?.map((file) => [reviewFileKey(file), file]));
+  const conflictHistory = new Map(review.rebaseConflicts?.map((file) => [reviewFileKey(file), file]));
   let { annotations, lineComments } = review;
-  for (const { section, before, after } of updates) {
+  for (const { section, before, after, rebase } of updates) {
     sections.set(section.id, after === undefined ? section : { ...section, revision: after.version });
     if (after === undefined) continue;
     revisions.set(section.id, after);
-    if (before === undefined || before.version === after.version) continue;
-    const move = moveReviewThreads(before, after);
+    if (before === undefined || (before.version === after.version && !rebase?.conflicts.length)) continue;
+    const move = moveReviewThreads(before, after, rebase?.mappers);
     const checkpoints = savedAnnotationAnchors(baselines.values(), section.id);
     const annotationsByPath = new Map<string, ReviewAnnotation[]>();
     for (const annotation of annotations) {
@@ -425,10 +459,24 @@ function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdat
     }
     const previousFiles = new Map(before.files.map((file) => [file.path, file]));
     const currentFiles = new Map(after.files.map((file) => [file.path, file]));
-    for (const change of changedFiles(before, after)) {
+    const changes = new Map(changedFiles(before, after).map((change) => [change.path, change]));
+    const conflicts = new Map(rebase?.conflicts.map((conflict) => [conflict.path, conflict.ranges]));
+    for (const path of conflicts.keys()) {
+      changes.set(path, { sectionId: section.id, path, removed: !currentFiles.has(path) });
+    }
+    const affected = new Set<string>();
+    for (const change of changes.values()) {
       const key = reviewFileKey(change);
       const previous = previousFiles.get(change.path);
       const current = currentFiles.get(change.path);
+      const conflict = conflicts.get(change.path);
+      const onlyMoved = rebase !== undefined && conflict === undefined && sameRebasedChanges(previous, current);
+      const historicalConflict = conflictHistory.get(key);
+      if (historicalConflict !== undefined && previous?.version !== current?.version) {
+        conflictHistory.set(key, { ...historicalConflict, ranges: [] });
+      }
+      if (!onlyMoved) affected.add(change.path);
+      if (onlyMoved && !pending.has(key)) continue;
       const anchors = annotationsByPath.get(change.path)?.map((annotation) => annotationAnchorSchema.parse(annotation));
       const baseline: PendingFileBaseline = baselines.get(key) ?? {
         sectionId: change.sectionId,
@@ -439,29 +487,43 @@ function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdat
         ...(previous !== undefined && anchors?.length ? { file: previous, annotationAnchors: anchors } : {}),
       };
       const hunks = changedHunks(baseline.hunks, current?.hunks);
-      if (baseline.version === (current?.version ?? null)) {
+      for (const hunk of hunksForRanges(current, conflict ?? [])) {
+        if (!hunks.some(({ side, line }) => side === hunk.side && line === hunk.line)) hunks.push(hunk);
+      }
+      if (conflict === undefined && baseline.version === (current?.version ?? null)) {
         pending.delete(key);
         baselines.delete(key);
       } else {
         pending.set(key, { ...change, hunks });
         baselines.set(key, baseline);
       }
+      const existingNotice = notices.get(key);
+      if (onlyMoved && existingNotice === undefined) continue;
       notices.delete(key);
-      notices.set(key, { ...change, hunks, id: randomUUID() });
+      notices.set(key, { ...change, hunks, id: onlyMoved ? existingNotice!.id : randomUUID() });
+    }
+    function reopen<T extends ReviewAnnotation | LineComment>(item: T, previous: T): T {
+      if (rebase === undefined || item.sectionId !== section.id || item.resolved !== true) return item;
+      const ranges = conflicts.get(item.path);
+      const touchesConflict = item.startLine !== undefined && ranges?.some((range) =>
+        range.side === item.side && range.startLine <= (item.endLine ?? item.startLine!) && range.endLine >= item.startLine!);
+      return touchesConflict || (affected.has(item.path) &&
+        (item.startLine === undefined || (item.outdated === true && previous.outdated !== true)))
+        ? { ...item, resolved: false } : item;
     }
     // Re-evaluate pending explanations from the version their text describes. This also
     // restores their original anchors when a file or hunk returns before review.
     annotations = annotations.map((annotation) => {
       const checkpoint = checkpoints.get(annotation.id);
-      if (checkpoint === undefined) return move(annotation);
+      if (checkpoint === undefined) return reopen(move(annotation), annotation);
       const { file, anchor } = checkpoint;
-      return move({
+      return reopen(move({
         ...annotation, path: file.path, side: anchor.side,
         startLine: anchor.startLine, endLine: anchor.endLine,
         outdated: anchor.outdated, replacement: anchor.replacement, archived: undefined,
-      }, file);
+      }, file), annotation);
     });
-    lineComments = lineComments.map((comment) => move(comment));
+    lineComments = lineComments.map((comment) => reopen(move(comment), comment));
   }
   return {
     ...review,
@@ -470,6 +532,7 @@ function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdat
     pendingChanges: [...pending.values()],
     pendingFileBaselines: [...baselines.values()],
     fileUpdates: [...notices.values()],
+    rebaseConflicts: conflictHistory.size ? [...conflictHistory.values()] : undefined,
     annotations,
     lineComments,
   };
@@ -531,6 +594,8 @@ async function refreshSources({ workspaceId, workspaceDirectory, reviewId, scope
   const errors: string[] = [];
   const updates = (await Promise.all(candidates.map(async (original) => {
     try {
+      if (scope === "local" && (review.activeRebase?.sections.some(({ id }) => id === original.id) ||
+        await reviewRebaseInProgress(workspaceDirectory, original))) return;
       const source = original.source.kind === "pull-request" ? await refreshPullReview(original.source) : original.source;
       const saved = revisionFor(review, original.id);
       if (source.kind === "pull-request" && original.source.kind === "pull-request" &&
@@ -541,6 +606,7 @@ async function refreshSources({ workspaceId, workspaceDirectory, reviewId, scope
         source.codeRevision === original.source.codeRevision && hasHunkRevisions(before)
         ? before
         : await captureSource(workspaceDirectory, section, before);
+      if (scope === "local" && await reviewRebaseInProgress(workspaceDirectory, section)) return;
       return after === saved && JSON.stringify(source) === JSON.stringify(original.source)
         ? undefined
         : { section, before, after };
@@ -556,6 +622,7 @@ async function refreshSources({ workspaceId, workspaceDirectory, reviewId, scope
     const current = reviews.find((item) => item.id === reviewId);
     if (current === undefined) return;
     const applicable = updates.filter(({ section }) =>
+      !current.activeRebase?.sections.some(({ id }) => id === section.id) &&
       revisionFor(current, section.id)?.version === revisionFor(review, section.id)?.version &&
       JSON.stringify(current.sections.find(({ id }) => id === section.id)) ===
         JSON.stringify(review.sections.find(({ id }) => id === section.id)),
@@ -582,12 +649,220 @@ async function prepareSourceUpdates(
   }));
 }
 
+type RebaseReviewInput = {
+  workspaceId: string;
+  workspaceDirectory: string;
+  reviewId?: string | undefined;
+  sourceAgentId: string;
+  action: "start" | "continue" | "abort";
+  sectionId?: string | undefined;
+  onto?: string | undefined;
+  signal?: AbortSignal | undefined;
+};
+
+async function startRebaseState(review: StoredReview, input: RebaseReviewInput) {
+  const { workspaceDirectory, sectionId } = input;
+  if (review.activeRebase !== undefined) throw new Error("This review already has a rebase in progress. Continue or abort it first.");
+  const sections = await Promise.all(review.sections.map(async (section) => ({
+    section,
+    worktree: await liveReviewWorktree(workspaceDirectory, section).catch(() => undefined),
+  })));
+  const liveSections = sections.filter(({ worktree }) => worktree !== undefined);
+  const worktrees = new Set(liveSections.map(({ worktree }) => worktree!.repoDir));
+  if (sectionId === undefined && worktrees.size > 1) {
+    throw new Error(`Select a worktree using its section ID (${liveSections.map(({ section }) => `${section.id}: ${section.label}`).join(", ")}).`);
+  }
+  const selected = sectionId === undefined ? liveSections[0] : liveSections.find(({ section }) => section.id === sectionId);
+  const target = selected?.worktree;
+  if (target === undefined) throw new Error("Choose a live review section for the checked-out development branch.");
+
+  const directory = target.repoDir;
+  const ontoRef = input.onto ?? target.baseRef;
+  if (ontoRef === undefined) throw new Error("Specify the commit or ref to rebase onto.");
+  const [originalHead, onto, branch] = await Promise.all([
+    resolveRebaseCommit(directory, "HEAD"),
+    resolveRebaseCommit(directory, ontoRef),
+    git(directory, "symbolic-ref", ["--quiet", "HEAD"]).then((raw) => raw.toString().trim()),
+  ]);
+  if (!branch.startsWith("refs/heads/")) throw new Error("Check out the development branch before starting its rebase.");
+  if (onto === originalHead) throw new Error("Choose a rebase target other than the current branch tip.");
+
+  async function mergeBase(ref: string | undefined): Promise<string> {
+    const oid = await resolveRebaseCommit(directory, ref ?? onto);
+    const result = (await git(directory, "merge-base", [originalHead, oid])).toString().trim();
+    if (!result) throw new Error("The development branch and its comparison base have no common commit.");
+    return result;
+  }
+
+  const worktreeScopes = sections.filter(({ worktree }) => worktree?.repoDir === directory && worktree.branch === target.branch);
+  const scopes = await Promise.all(worktreeScopes.map(async ({ section, worktree }) => ({
+    id: section.id,
+    prefix: worktree!.prefix,
+    base: await mergeBase(worktree!.baseRef ?? target.baseRef),
+  })));
+  const comparisonBase = scopes.find(({ id }) => id === selected?.section.id)!.base;
+  const upstream = comparisonBase === originalHead ? await mergeBase(onto) : comparisonBase;
+  const state: ActiveRebase = { directory, branch, originalHead, upstream, onto, ontoRef, sections: scopes, resolutions: [] };
+  return { state, sections: worktreeScopes.map(({ section }) => section) };
+}
+
+const rebasingWorktrees = new Set<string>();
+
+export async function rebaseAiReview(input: RebaseReviewInput) {
+  return withWorkspaceLock(input.workspaceId, async () => {
+    const reviews = await readWorkspaceReviews(input.workspaceId);
+    const index = findTargetReviewIndex(reviews, input.reviewId, input.sourceAgentId);
+    const original = reviews[index] ?? (input.reviewId === undefined && reviews.length === 1 ? reviews[0] : undefined);
+    if (original === undefined) throw new Error(input.reviewId === undefined && reviews.length > 1
+      ? `Specify the Code Review ID (${reviews.map(({ id, title }) => `${id}: ${title}`).join(", ")}).`
+      : "No matching Code Review in this workspace.");
+    const reviewId = original.id;
+    const starting = input.action === "start" ? await startRebaseState(original, input) : undefined;
+    let state = starting?.state ?? original.activeRebase;
+    if (state === undefined) throw new Error("This review has no tracked rebase.");
+    const { directory, branch, originalHead, upstream, onto } = state;
+    if (rebasingWorktrees.has(directory)) throw new Error("Another Code Review action is rebasing this worktree.");
+    rebasingWorktrees.add(directory);
+    let review = original;
+    const save = async (next: StoredReview) => {
+      const updated = { ...next, updatedAt: Date.now() };
+      await writeWorkspaceReviews(input.workspaceId, reviews.map((item) => item.id === reviewId ? updated : item));
+      review = updated;
+    };
+    async function readIdentity() {
+      const identity = await rebaseIdentity(directory);
+      if (identity !== undefined && (identity.branch !== branch || identity.originalHead !== originalHead || identity.onto !== onto)) {
+        throw new Error("The worktree has a different rebase in progress.");
+      }
+      return identity;
+    }
+    try {
+      const identity = await rebaseIdentity(directory);
+      const currentBranch = (await git(directory, "symbolic-ref", ["--quiet", "HEAD"])).toString().trim();
+      let options: string[] | undefined;
+      if (starting !== undefined) {
+        if (identity !== undefined || currentBranch !== branch) throw new Error("Finish the current Git operation before rebasing the development branch.");
+        const dirty = await git(directory, "status", ["--porcelain", "--untracked-files=no"]);
+        if (dirty.length > 0) throw new Error("Commit or stash tracked changes before rebasing this review.");
+        const updates = await prepareSourceUpdates(input.workspaceDirectory, starting.sections, review);
+        if (updates.some(({ after }) => after === undefined)) throw new Error("Could not capture the entire review before rebasing.");
+        if (await resolveRebaseCommit(directory, "HEAD") !== originalHead) throw new Error("The branch moved before the rebase started. Try again.");
+        await save({ ...applySourceUpdates(review, updates), activeRebase: state });
+        options = ["--merge", "--no-autostash", "--no-update-refs", "--no-autosquash", "--onto", onto, upstream];
+      } else if (identity !== undefined) {
+        await readIdentity();
+        if (input.action === "continue") {
+          const paths = await unmergedPaths(directory);
+          if (paths.length > 0) {
+            state = { ...state, stopped: await recordConflictStop(directory, paths, state.stopped) };
+            await save({ ...review, activeRebase: state });
+            return { status: "conflict" as const, reviewId, paths };
+          }
+          if (state.stopped !== undefined) {
+            const tree = (await git(directory, "write-tree", [])).toString().trim();
+            const resolutions = await resolvedConflicts(directory, state.stopped, tree);
+            state = { ...state, stopped: undefined, resolutions: [...state.resolutions, ...resolutions] };
+            await save({ ...review, activeRebase: state });
+          }
+        }
+        options = [input.action === "abort" ? "--abort" : "--continue"];
+      } else if (currentBranch !== branch) {
+        throw new Error("Check out the original development branch to update this review.");
+      }
+
+      let failure: unknown;
+      if (options !== undefined) {
+        try {
+          await git(directory, "rebase", options, [], { signal: input.signal });
+        } catch (error) {
+          failure = error;
+        }
+      }
+
+      if (await readIdentity() !== undefined) {
+        const paths = await unmergedPaths(directory);
+        if (paths.length > 0) {
+          const stopped = await recordConflictStop(directory, paths);
+          await save({ ...review, activeRebase: { ...state, stopped } });
+          return { status: "conflict" as const, reviewId, paths };
+        }
+        return { status: "stopped" as const, reviewId, detail: failure instanceof Error ? failure.message : undefined };
+      }
+
+      const head = await resolveRebaseCommit(directory, "HEAD");
+      const finalBranch = (await git(directory, "symbolic-ref", ["--quiet", "HEAD"])).toString().trim();
+      if (finalBranch !== branch) throw new Error("The original development branch is not checked out after the rebase.");
+      if (input.action === "abort" && options === undefined && head !== originalHead) {
+        throw new Error("The branch has moved. Continue to reconcile the completed rebase with its review.");
+      }
+      const ancestor = (await git(directory, "merge-base", [head, onto])).toString().trim() === onto;
+      if (input.action === "abort" || (head === originalHead && (failure !== undefined || !ancestor))) {
+        await save({ ...review, activeRebase: undefined });
+        if (failure !== undefined) throw failure;
+        return { status: "aborted" as const, reviewId };
+      }
+      if (!ancestor) throw new Error("The current branch does not contain the selected rebase target.");
+
+      const result = await refreshRebasedReview(input.workspaceDirectory, review, state, head);
+      await save(result);
+      return { status: "complete" as const, reviewId, head, pendingFiles: result.pendingChanges?.length ?? 0,
+        conflictFiles: result.rebaseConflicts?.length ?? 0 };
+    } finally {
+      rebasingWorktrees.delete(directory);
+    }
+  });
+}
+
+async function refreshRebasedReview(directory: string, review: StoredReview, state: ActiveRebase, head: string): Promise<StoredReview> {
+  const finalConflicts = await finalRebaseConflicts(state, head);
+  const matchingRef = await resolveRebaseCommit(state.directory, state.ontoRef).catch(() => undefined);
+  const from = matchingRef === state.onto ? state.ontoRef : state.onto;
+  const rebased = new Set(state.sections.map(({ id }) => id));
+  const updates: SectionUpdate[] = [];
+  const carriedConflicts = review.rebaseConflicts?.filter(({ sectionId }) => !rebased.has(sectionId)) ?? [];
+  for (const scope of state.sections) {
+    const original = review.sections.find(({ id }) => id === scope.id);
+    if (original === undefined) continue;
+    const section: ReviewSection = { ...original,
+      source: { kind: "range", from, to: "WORKTREE" },
+      git: { ...original.git, branch: state.branch.slice("refs/heads/".length), baseBranch: from },
+    };
+    const before = revisionFor(review, section.id);
+    const after = await captureSource(directory, section, before);
+    if (after === undefined) throw new Error("Could not read the rebased review diff.");
+    const files = new Map(after.files.map((file) => [file.path, file]));
+    const worktreeFiles = new Map(after.files.map((file) => [file.worktreePath, file]));
+    const conflicts = [...finalConflicts].flatMap(([path, ranges]) => {
+      const displayPath = worktreeFiles.get(path)?.path ?? reviewPathOf(section, scope.prefix, path);
+      return displayPath === undefined ? [] : [{ sectionId: section.id, path: displayPath,
+        ranges: rebaseConflictRanges(files.get(displayPath), ranges) }];
+    });
+    const mappers = new Map<string, Record<"old" | "new", ReviewLineMapper>>();
+    const threadedPaths = new Set([...review.annotations, ...review.lineComments].flatMap((item) =>
+      item.sectionId === scope.id && item.startLine !== undefined ? [item.path] : []));
+    for (const path of threadedPaths) {
+      const repoPath = files.get(path)?.worktreePath;
+      if (repoPath === undefined || before?.files.find((file) => file.path === path)?.worktreePath !== repoPath) continue;
+      const [old, next] = await Promise.all([
+        unchangedLineMapper(state.directory, scope.base, state.onto, repoPath),
+        unchangedLineMapper(state.directory, state.originalHead, head, repoPath),
+      ]);
+      mappers.set(path, { old, new: next });
+    }
+    carriedConflicts.push(...conflicts);
+    updates.push({ section, before, after, rebase: { conflicts, mappers } });
+  }
+  const updated = applySourceUpdates(review, updates);
+  return { ...updated, activeRebase: undefined, rebaseConflicts: carriedConflicts };
+}
+
 export async function publishAiReview(input: PublishReviewInput): Promise<AiReviewDocument> {
   return withWorkspaceLock(input.workspaceId, async () => {
     const now = Date.now();
     const reviews = await readWorkspaceReviews(input.workspaceId);
     const existingIndex = findTargetReviewIndex(reviews, input.reviewId, input.sourceAgentId);
     const previous = existingIndex === -1 ? undefined : reviews[existingIndex];
+    if (previous?.activeRebase !== undefined) throw new Error("Complete or abort the tracked rebase before republishing this review.");
     const replace = input.replace ?? true;
     const normalizedSections = await Promise.all(input.sections.map((section) =>
       prepareSection(section, previous?.sections.find((item) => item.id === section.id), input.workspaceDirectory),
@@ -639,6 +914,7 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
         existing?.pendingFileBaselines, new Set(builtIncoming.map(({ id }) => id)),
       ),
       fileUpdates: replace ? undefined : existing?.fileUpdates,
+      rebaseConflicts: existing?.rebaseConflicts?.filter(({ sectionId }) => sections.some(({ id }) => id === sectionId)),
       annotations,
       lineComments: existing?.lineComments ?? [],
       generalReplies: existing?.generalReplies ?? [],
@@ -761,6 +1037,10 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
 
     if (input.reviewedRevision !== undefined && pendingReviewRevision(previous) !== input.reviewedRevision) {
       throw new Error("The code changed after this revision was read. Call code_review_read_updates again.");
+    }
+    if (previous.activeRebase !== undefined && (input.reviewedRevision !== undefined || input.upsertSections?.length ||
+      input.upsertAnnotations?.length || input.removeAnnotationIds?.length)) {
+      throw new Error("Complete or abort the tracked rebase before updating its diff explanations.");
     }
     const sourceUpdates = new Map<string, ReviewSection>();
     for (const section of input.upsertSections ?? []) {
@@ -942,6 +1222,7 @@ export async function clearAiReview(
     if (target === undefined) {
       return { removedId: null };
     }
+    if (target.activeRebase !== undefined) throw new Error("Complete or abort the tracked rebase before removing this review.");
 
     await writeWorkspaceReviews(
       workspaceId,

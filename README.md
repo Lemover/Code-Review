@@ -4,13 +4,24 @@ AI Code Review workspace plugin for [Paseo](https://paseo.sh), built on top of [
 
 ## Install
 
-Enable plugins on a Paseo 0.20.0 or later daemon (`pluginsEnabled: true`). Install from GitHub with the CLI.
+Enable plugins on a Paseo 0.22.0 or later daemon (`pluginsEnabled: true`). Install from GitHub with the CLI.
 
 ```sh
 paseo plugin install git:Lemover/Code-Review
 ```
 
-Run `paseo plugin update code-review` to get a newer revision of the same Git source. Open a workspace session after installation. The plugin attaches `code_review_publish`, `code_review_update`, `code_review_read_updates`, `code_review_clear`, and `code_review_read_pr` to interactive workspace agents via Paseo's `agent.open.before` hook.
+Run `paseo plugin update code-review` to get a newer revision of the same Git source.
+
+## Enable Code Review in a conversation
+
+Ordinary conversations start without the Code Review tools and system prompt. In an existing workspace conversation, run `/code-review` to enable them for that conversation. You can add the request on the same line.
+
+```text
+/code-review Review the local changes and explain each hunk.
+/code-review Review https://github.com/OWNER/REPO/pull/123 and translate the PR discussion.
+```
+
+Paseo reloads the provider session on first enablement and keeps the conversation history. Activation waits for an active turn to finish. If the agent remains busy, retry after it finishes. The setting stays with the conversation when it is resumed. **Review updates**, **Request translation**, and sending an existing review's feedback also enable Code Review on their target conversation. You can browse the panel and saved reviews without enabling the tools.
 
 ## Review inputs
 
@@ -22,7 +33,7 @@ Live local reviews require `git` on the daemon's `PATH`. Public PRs can be read 
 
 ### Review a patch without a checkout
 
-Open an agent session in a Paseo workspace with Code Review loaded. Ask the agent to publish this example via `code_review_publish` and open the Code Review panel. The panel displays `src/greeting.ts` with a one-line diff and an explanation anchored to the new line 1.
+Run `/code-review` in a Paseo workspace conversation, then ask the agent to publish this example via `code_review_publish`. The panel displays `src/greeting.ts` with a one-line diff and an explanation anchored to the new line 1.
 
 ```json
 {
@@ -57,6 +68,16 @@ The panel follows local Git changes and checks the current GitHub PR about every
 Choose **Review updates** to ask the source agent to review the pending hunks with `code_review_read_updates` and apply the result to the same review. The complete diff stays available. When earlier reasoning applies to the updated code, the agent rewrites it together with the new explanation and reuses an existing card ID. Explanations for confirmed removals leave the active review counts. Replies and drafts remain accessible as earlier discussions, and an uncertain line anchor remains visible for review. The file tree updates its pending hunk count and the resolved and total review item counts as changes arrive. If the code changes during the AI review, the agent checks the new revision before updating it.
 
 **Unread updates** lists files with newly changed code or updated explanations. Select a notice to jump to its location. You can collapse the list or dismiss a notice. Dismissed hunks still count as pending until reviewed.
+
+### Rebase a reviewed branch
+
+```text
+/code-review Rebase the reviewed branch onto origin/main and update the existing review.
+```
+
+The review must point to a checked-out development branch in a local Git worktree. Commit or stash tracked changes first and make sure the target ref exists locally. The agent uses `code_review_rebase` to start and continue the rebase. A stopped rebase keeps the previous diff and review progress visible until the agent stages the resolutions and continues. This workflow uses the Git merge backend and requires Git 2.38 or later.
+
+After the rebase, the existing review updates to the new base. Resolved explanations and discussions follow unchanged code to its new line numbers. Changed hunks and conflict resolutions enter the pending review. A warm background marks the conflict ranges in **All changes**. Structural conflicts such as a deleted file have a **Rebase conflict** file label when no line range is available. The agent can explain the pending hunks through the incremental review workflow.
 
 ## GitHub comments
 

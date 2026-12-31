@@ -7,6 +7,7 @@ import {
 import { z } from "zod";
 
 import {
+  aiReviewEnableRpc,
   annotationCategorySchema,
   diffSourceSchema,
   prCommentTranslationsSchema,
@@ -19,7 +20,7 @@ import {
   type VerificationDelegationConfig,
   type viewSettings,
 } from "../shared/settings";
-import { clearAiReview, findAiReview, pendingReviewRevision, publishAiReview, refreshAiReview, updateAiReview } from "./ai-review-store";
+import { clearAiReview, findAiReview, pendingReviewRevision, publishAiReview, rebaseAiReview, refreshAiReview, updateAiReview } from "./ai-review-store";
 import { pullReviewContent, readReviewSourceFiles, type ReviewSourceFile } from "./ai-review-diff";
 import { fetchPullReview, loadPullReview, parsePullRequestUrl, pullReviewSource, storePullReview } from "./github-review";
 
@@ -368,6 +369,9 @@ const readUpdatesTool = defineAgentTool({
       if (errors.length > 0) return { isError: true, text: errors.join("\n") };
     }
     const review = await findAiReview(agent.workspaceId, input.reviewId);
+    if (review.activeRebase !== undefined) {
+      return { isError: true, text: "Complete or abort the tracked rebase before reviewing its updated hunks." };
+    }
     const revision = pendingReviewRevision(review);
     if (input.revision !== undefined && input.revision !== revision) {
       return { isError: true, text: "The review changed while you were reading it. Start again at the first page." };
@@ -391,6 +395,8 @@ const readUpdatesTool = defineAgentTool({
         ...change,
         patchAvailable: actual?.hunks !== undefined,
         patch: selected.join("\n"),
+        rebaseConflictRanges: lineOffset > 0 ? undefined : review.rebaseConflicts?.find(({ sectionId, path }) =>
+          sectionId === change.sectionId && path === change.path)?.ranges,
         lineOffset,
         annotations: lineOffset > 0 ? undefined : review.annotations.filter((ann) =>
           !ann.archived && ann.sectionId === change.sectionId && ann.path === change.path).map((ann) => ({
@@ -418,7 +424,50 @@ const readUpdatesTool = defineAgentTool({
   },
 });
 
-const allTools: readonly AgentToolDefinition[] = [publishTool, updateTool, clearTool, readPrTool, readUpdatesTool];
+const rebaseTool = defineAgentTool({
+  name: "code_review_rebase",
+  title: "Rebase the branch for a Code Review",
+  description: "Rebase the checked-out development branch for an existing local Code Review on explicit user request. " +
+    "The tool refreshes the existing review on completion, preserves unaffected review progress, and records rebase conflicts. " +
+    "On conflict, resolve and stage the files before calling this tool with action 'continue'.",
+  input: z.object({
+    action: z.enum(["start", "continue", "abort"]),
+    reviewId: z.string().min(1).optional().describe("Defaults to this agent's review or the only review in the workspace"),
+    sectionId: z.string().min(1).optional().describe("For start, select a live section when the review contains multiple worktrees"),
+    onto: z.string().trim().min(1).optional().describe("For start, the local ref or commit to rebase onto. Defaults to this section's comparison base."),
+  }),
+  async execute(input, { agent, paseo, signal }) {
+    if (agent.workspaceId === null) return { isError: true, text: "This agent has no Paseo workspace." };
+    try {
+      const workspace = paseo.workspaces.ref(agent.workspaceId);
+      const directory = workspace.directory ?? (await workspace.refresh())?.workspaceDirectory ?? agent.cwd;
+      const result = await rebaseAiReview({ ...input, workspaceId: agent.workspaceId, workspaceDirectory: directory,
+        sourceAgentId: agent.id, signal });
+      switch (result.status) {
+        case "complete":
+          return { structuredContent: result, text: `Rebased to ${result.head} and refreshed Code Review ${result.reviewId}. ` +
+            `${result.conflictFiles} conflict file(s), ${result.pendingFiles} pending file(s). ` +
+            "Review pending changes using code_review_read_updates and update the existing review." };
+        case "conflict":
+          return { structuredContent: result, text: `Rebase paused for conflicts in ${result.paths.join(", ")}. ` +
+            "Resolve and stage the files, then call code_review_rebase with action 'continue'." };
+        case "stopped":
+          return { structuredContent: result, isError: true, text: result.detail ?? "Rebase is still in progress." };
+        case "aborted":
+          return { structuredContent: result, text: "Rebase ended on the original branch. The review progress was preserved." };
+      }
+    } catch (error) {
+      return { isError: true, text: error instanceof Error ? error.message : String(error) };
+    }
+  },
+});
+
+const allTools: readonly AgentToolDefinition[] = [publishTool, updateTool, clearTool, readPrTool, readUpdatesTool, rebaseTool];
+const reviewEnabledKey = "code-review.enabled";
+
+function isBusy(agent: { status: string; activeTurn?: unknown }): boolean {
+  return agent.status === "running" || agent.status === "initializing" || agent.activeTurn != null;
+}
 
 const baseReviewInstruction =
   "Local Code Review panel is available via `code_review_publish` and `code_review_update`. " +
@@ -446,7 +495,11 @@ export function buildReviewSystemInstruction(delegation: VerificationDelegationC
     "Reuse an existing ID and add other IDs covered by the synthesis to mergeAnnotationIds. " +
     "Use removeAnnotationIds only for outdated explanations whose code is confirmed gone without replacement. Keep old anchors when there is insufficient evidence. " +
     "Apply the result with `code_review_update` and the returned `reviewedRevision`.";
-  const instructions = `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}\n\n${updateInstructions}`;
+  const rebaseInstructions =
+    "When the user explicitly asks to rebase a branch with an existing Code Review, start with code_review_rebase. " +
+    "If it stops on conflicts, resolve and stage the affected files in the selected worktree and call code_review_rebase with action 'continue'. " +
+    "Use the tool for every continuation so Git conflict ranges can be recorded. After it completes, apply the incremental review workflow above to pending files on the same review ID. Explain conflict resolutions on the affected ranges and preserve resolved status for unaffected explanations.";
+  const instructions = `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}\n\n${updateInstructions}\n\n${rebaseInstructions}`;
 
   return delegationLine === null
     ? instructions
@@ -457,23 +510,72 @@ export function registerAiReviewAgentTools(
   server: PluginServerContext,
   settings?: PluginSettings<typeof viewSettings.schema>,
 ): void {
+  const enabling = new Map<string, {
+    toolsAttached: boolean;
+    result: Promise<"enabled" | "busy">;
+  }>();
+
+  server.handle(aiReviewEnableRpc, async ({ workspaceId, agentId }, { paseo }) => {
+    const agent = paseo.agents.ref(agentId);
+    const snapshot = (await agent.refresh())?.agent;
+    if (!snapshot || snapshot.workspaceId !== workspaceId || snapshot.background ||
+      snapshot.archivedAt != null || snapshot.status === "closed") {
+      throw new Error("Open an interactive conversation in this workspace to enable Code Review.");
+    }
+
+    const pending = enabling.get(agentId);
+    if (pending !== undefined) return pending.result;
+    if (snapshot.metadata?.[reviewEnabledKey] === true) return "enabled";
+    if (isBusy(snapshot)) return "busy";
+
+    const activation = { toolsAttached: false, result: enable() };
+    enabling.set(agentId, activation);
+    try {
+      return await activation.result;
+    } finally {
+      enabling.delete(agentId);
+    }
+
+    async function enable(): Promise<"enabled" | "busy"> {
+      await agent.setMetadata({ [reviewEnabledKey]: true });
+      let enabled = false;
+      try {
+        const current = (await agent.refresh())?.agent;
+        if (!current || current.archivedAt != null || current.status === "closed") {
+          throw new Error("The conversation closed while enabling Code Review.");
+        }
+        if (isBusy(current)) return "busy";
+        if (current.backgroundWork?.count) {
+          throw new Error("Wait for the conversation's background work to finish before enabling Code Review.");
+        }
+        const reloaded = (await agent.reload())?.agent;
+        if (!reloaded || reloaded.status === "error" || reloaded.status === "closed") {
+          throw new Error("Could not reload the conversation for Code Review.");
+        }
+        if (!activation.toolsAttached) {
+          throw new Error("This conversation's provider or tool policy does not allow Code Review tools.");
+        }
+        enabled = true;
+        return "enabled";
+      } finally {
+        if (!enabled) await agent.setMetadata({ [reviewEnabledKey]: null });
+      }
+    }
+  });
+
   server.addHook("agent.open.before", async ({ request }) => {
-    if (request.background || request.purpose !== "interactive" || request.workspaceId === null) {
+    if (request.background || request.purpose !== "interactive" || request.workspaceId === null ||
+      request.metadata[reviewEnabledKey] !== true || !request.capabilities.tools) {
       return;
     }
 
     const disabled = new Set(request.capabilities.disabledTools);
-    const enabledTools = request.capabilities.tools
-      ? allTools.filter((tool) => !disabled.has(tool.name))
-      : [];
-
-    if (enabledTools.length === 0 && !request.capabilities.appendSystemPrompt) {
-      return;
-    }
+    const enabledTools = allTools.filter((tool) => !disabled.has(tool.name));
+    if (enabledTools.length === 0) return;
 
     let delegation = verificationDelegationOf({});
 
-    if (settings !== undefined) {
+    if (request.capabilities.appendSystemPrompt && settings !== undefined) {
       const readState = await settings.read().catch(() => null);
 
       if (readState?.status === "ready") {
@@ -481,13 +583,14 @@ export function registerAiReviewAgentTools(
       }
     }
 
-    const instruction = buildReviewSystemInstruction(delegation);
+    const activation = enabling.get(request.agentId);
+    if (activation !== undefined) activation.toolsAttached = true;
 
     return {
       ...request,
-      ...(enabledTools.length > 0 ? { tools: [...request.tools, ...enabledTools] } : {}),
-      ...(request.capabilities.appendSystemPrompt && enabledTools.length > 0
-        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), instruction] }
+      tools: [...request.tools, ...enabledTools],
+      ...(request.capabilities.appendSystemPrompt
+        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildReviewSystemInstruction(delegation)] }
         : {}),
     };
   });

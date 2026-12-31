@@ -32,7 +32,7 @@ import { git } from "./git";
 import { highlightedTogether, highlightFileLines, type UnhighlightedDiff } from "./highlight";
 import { isRename } from "./patch";
 import { remotesConfigured } from "./remotes";
-import { emptyTree } from "./repository";
+import { emptyTree, gitPathOf } from "./repository";
 import { versionOf } from "./version";
 import {
   hasCompletePatch,
@@ -105,7 +105,7 @@ function fileStatusFromCode(code: string): FileStatus {
   return "modified";
 }
 
-function parseNameStatusZ(output: Buffer): ListedPath[] {
+export function parseNameStatusZ(output: Buffer): ListedPath[] {
   const tokens = output.toString("utf8").split("\0");
   const files: ListedPath[] = [];
 
@@ -1005,9 +1005,36 @@ async function sectionGitChanges(
 export interface ReviewSourceFile {
   path: string;
   previousPath?: string | undefined;
+  worktreePath?: string | undefined;
   version: string;
   baseVersion?: string | undefined;
+  structure?: string | undefined;
   hunks?: UnhighlightedDiff["hunks"] | undefined;
+}
+
+export async function liveReviewWorktree(workspaceDirectory: string, section: ReviewSection) {
+  if (section.source.kind !== "range" && section.source.kind !== "working") return;
+  const location = await gitSectionLocation(workspaceDirectory, section, effectiveGitTarget(section));
+  const refs = await reviewRefs(location.repoDir, section);
+  if (refs.branch === "HEAD" || !refs.live) return;
+  if (section.git?.branch !== undefined && await resolveSymbolicName(location.repoDir, section.git.branch) !== refs.branch) return;
+  return { ...location, branch: refs.branch, baseRef: refs.baseRef };
+}
+
+export async function reviewRebaseInProgress(workspaceDirectory: string, section: ReviewSection): Promise<boolean> {
+  if (section.source.kind !== "range" && section.source.kind !== "working") return false;
+  const { repoDir } = await gitSectionLocation(workspaceDirectory, section, effectiveGitTarget(section));
+  for (const name of ["rebase-merge", "rebase-apply"]) {
+    const path = await gitPathOf(repoDir, name);
+    if ((await stat(path).catch(() => null))?.isDirectory()) return true;
+  }
+  return false;
+}
+
+export function reviewPathOf(section: ReviewSection, prefix: string, path: string): string | undefined {
+  if (prefix && !path.startsWith(`${prefix}/`)) return;
+  if (!section.files?.length) return sectionPath(prefix, path);
+  return section.files.find((file) => repoPath(prefix, file) === path);
 }
 
 // Use the canonical source, independent of whitespace, file expansion, and commit preview settings.
@@ -1050,8 +1077,10 @@ export async function readReviewSourceFiles(
       const diff = await readSingleGitDiff(location.repoDir, baseArgs, entry, false);
       return {
         path: entry.displayPath,
+        worktreePath: entry.path,
         previousPath: entry.renamedFrom === undefined ? undefined : sectionPath(location.prefix, entry.renamedFrom),
         version: diff.version,
+        structure: JSON.stringify([entry.fileStatus, diff.kind, diff.mode, entry.renamedFrom]),
         baseVersion: entry.fileStatus === "added" ? "absent" : diff.kind === "text"
           ? versionOf(JSON.stringify(diff.hunks.flatMap(({ lines }) =>
             lines.filter(({ kind }) => kind !== "added").map(({ text, newline }) => [text, newline]),

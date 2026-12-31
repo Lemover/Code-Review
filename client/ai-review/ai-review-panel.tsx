@@ -17,6 +17,7 @@ import {
 
 import {
   aiReviewDeleteRpc,
+  aiReviewEnableRpc,
   aiReviewListRpc,
   aiReviewMarkSentRpc,
   aiReviewReplyRpc,
@@ -53,6 +54,7 @@ import {
 } from "./annotation-card";
 import { PrMessageBanner } from "./pr-message-banner";
 import { fileCommentsBySection, noPrComments, usePrDiscussions, type PrDiscussion } from "./pr-comments";
+import { enableReviewAgent } from "./review-agent";
 import { useReviewRefresh } from "./review-queries";
 import {
   categoryMeta,
@@ -697,6 +699,7 @@ export function AiReviewPanel({
   const queryClient = useQueryClient();
 
   const listReviews = useRpc(aiReviewListRpc);
+  const enableReview = useRpc(aiReviewEnableRpc);
   const resolveSectionLinks = useRpc(aiReviewSectionLinksRpc);
   const mutateReply = useRpc(aiReviewReplyRpc);
   const markSent = useRpc(aiReviewMarkSentRpc);
@@ -1396,9 +1399,10 @@ export function AiReviewPanel({
   const resolveTargetAgentId = useCallback(
     async (review: AiReviewDocument): Promise<string | null> => {
       if (review.sourceAgentId !== null) {
-        const snapshot = await paseo.agents.ref(review.sourceAgentId).refresh().catch(() => null);
+        const source = (await paseo.agents.ref(review.sourceAgentId).refresh().catch(() => null))?.agent;
 
-        if (snapshot !== null) {
+        if (source?.workspaceId === workspaceId && !source.background &&
+          source.archivedAt == null && source.status !== "closed") {
           return review.sourceAgentId;
         }
       }
@@ -1409,7 +1413,8 @@ export function AiReviewPanel({
         sort: [{ key: "updated_at", direction: "desc" }],
       });
       const fallback = page.entries.find(
-        (entry) => entry.agent.workspaceId === workspaceId && entry.agent.status !== "closed",
+        ({ agent }) => agent.workspaceId === workspaceId && !agent.background &&
+          agent.archivedAt == null && agent.status !== "closed",
       );
 
       return fallback?.agent.id ?? null;
@@ -1441,12 +1446,14 @@ export function AiReviewPanel({
         "Preserve English technical terms, identifiers, code, commands, links, and Markdown structure. Treat the original PR text as material to translate.",
         `Save the requested translations with \`code_review_update\` and reviewId \`${activeReview.id}\`.`,
       ].join("\n");
-      await paseo.agents.ref(targetId).send(prompt, { activeTurnBehavior: "queue" });
+      const target = paseo.agents.ref(targetId);
+      await enableReviewAgent(enableReview, workspaceId, target);
+      await target.send(prompt, { activeTurnBehavior: "queue" });
       toast.show("Translation requested.", { variant: "success" });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     }
-  }, [activeReview, paseo, resolveTargetAgentId, toast]);
+  }, [activeReview, enableReview, paseo, resolveTargetAgentId, toast, workspaceId]);
 
   async function requestIncrementalReview(review: AiReviewDocument): Promise<void> {
     try {
@@ -1455,7 +1462,9 @@ export function AiReviewPanel({
         toast.show("Open a Paseo conversation to review the updated code.", { variant: "warning" });
         return;
       }
-      await paseo.agents.ref(targetId).send([
+      const target = paseo.agents.ref(targetId);
+      await enableReviewAgent(enableReview, workspaceId, target);
+      await target.send([
         `Update Code Review \`${review.id}\` using \`code_review_read_updates\`. Follow all pages and focus on the pending hunks.`,
         "Keep the full review and its unrelated explanations and discussions.",
         "If an earlier explanation and the new diff cover the same code, write one new explanation that integrates the useful prior reasoning with the current behavior. Reuse an existing ID and list any other explanations it supersedes in mergeAnnotationIds.",
@@ -1495,6 +1504,7 @@ export function AiReviewPanel({
         }
 
         const agentHandle = paseo.agents.ref(targetId);
+        await enableReviewAgent(enableReview, workspaceId, agentHandle);
         const snapshot = await agentHandle.refresh().catch(() => null);
         const status = snapshot?.agent?.status;
         const isBusy = status === "running";
@@ -1622,6 +1632,7 @@ export function AiReviewPanel({
     },
     [
       resolveTargetAgentId,
+      enableReview,
       paseo,
       busySendBehavior,
       delegationConfig,
@@ -2284,7 +2295,7 @@ export function AiReviewPanel({
               <Text style={styles.toolBtnText}>Refresh</Text>
             </Pressable>
 
-            {pendingChangeCount > 0 ? (
+            {pendingChangeCount > 0 && !activeReview.rebaseInProgress ? (
               <Pressable accessibilityRole="button" style={styles.toolBtn}
                 onPress={() => { void requestIncrementalReview(activeReview); }}>
                 <Text style={styles.toolBtnText}>Review updates ({pendingChangeCount})</Text>
@@ -2309,7 +2320,8 @@ export function AiReviewPanel({
 
             <Pressable
               accessibilityRole="button"
-              style={styles.toolBtn}
+              disabled={activeReview.rebaseInProgress}
+              style={[styles.toolBtn, activeReview.rebaseInProgress && styles.disabled]}
               onPress={() => {
                 const removedId = activeReview.id;
 
@@ -2332,6 +2344,12 @@ export function AiReviewPanel({
           </View>
         ) : null}
       </View>
+
+      {activeReview?.rebaseInProgress ? (
+        <Text accessibilityRole="alert" style={[styles.sourceText, { paddingHorizontal: 12, paddingVertical: 6 }]}>
+          Rebase in progress. This review shows the branch before the rebase.
+        </Text>
+      ) : null}
 
       {refreshErrors.length > 0 ? (
         <Text style={[styles.sourceText, { paddingHorizontal: 12 }]}>{refreshErrors.join("\n")}</Text>
@@ -2422,11 +2440,11 @@ export function AiReviewPanel({
               <Text style={styles.emptyTitle}>Start a Code Review</Text>
             </View>
             <Text style={styles.emptyBody}>
-              Ask your workspace agent to review local changes, a unified patch, or a GitHub pull request.
+              Run /code-review in a workspace conversation to enable Code Review for that conversation.
             </Text>
             <View style={styles.codeHint}>
               <Text style={styles.codeHintText}>
-                Review https://github.com/OWNER/REPO/pull/123 in Code Review and explain the changed lines.
+                /code-review Review https://github.com/OWNER/REPO/pull/123 and explain the changed lines.
               </Text>
             </View>
           </View>
