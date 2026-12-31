@@ -15,11 +15,14 @@ import { z } from "zod";
 import { captureWorkingBase, readReviewSourceFiles } from "./ai-review-diff";
 import { loadPullReview, refreshPullReview } from "./github-review";
 import {
+  annotationAnchorSchema,
+  archiveAnnotation,
   changedFiles,
   changedHunks,
   hasHunkRevisions,
   moveReviewThreads,
   pendingFileBaselineSchema,
+  rangesOverlap,
   sectionRevision,
   sectionRevisionSchema,
   type PendingFileBaseline,
@@ -72,6 +75,7 @@ export interface AnnotationInput {
   category?: AnnotationCategory | undefined;
   order?: number | undefined;
   resolved?: boolean | undefined;
+  mergeAnnotationIds?: string[] | undefined;
 }
 
 export interface PublishReviewInput {
@@ -370,6 +374,34 @@ function reviewFileKey({ sectionId, path }: Pick<ReviewFileChange, "sectionId" |
   return JSON.stringify([sectionId, path]);
 }
 
+type AnnotationCheckpoint = {
+  file: NonNullable<PendingFileBaseline["file"]>;
+  anchor: z.infer<typeof annotationAnchorSchema>;
+};
+
+function savedAnnotationAnchors(baselines: Iterable<PendingFileBaseline>, sectionId: string) {
+  const checkpoints = new Map<string, AnnotationCheckpoint>();
+  for (const { sectionId: id, file, annotationAnchors } of baselines) {
+    if (id !== sectionId || file === undefined) continue;
+    for (const anchor of annotationAnchors ?? []) checkpoints.set(anchor.id, { anchor, file });
+  }
+  return checkpoints;
+}
+
+function discardEditedAnchors(
+  baselines: readonly PendingFileBaseline[] | undefined,
+  annotationIds: ReadonlySet<string>,
+): PendingFileBaseline[] | undefined {
+  if (annotationIds.size === 0) return baselines?.slice();
+  return baselines?.map((baseline) => {
+    if (baseline.annotationAnchors === undefined) return baseline;
+    const remaining = baseline.annotationAnchors.filter(({ id }) => !annotationIds.has(id));
+    return remaining.length === 0
+      ? { ...baseline, file: undefined, annotationAnchors: undefined }
+      : { ...baseline, annotationAnchors: remaining };
+  });
+}
+
 function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdate[]): StoredReview {
   const sections = new Map(review.sections.map((section) => [section.id, section]));
   const revisions = new Map(review.sourceRevisions?.map((entry) => [entry.sectionId, entry]));
@@ -383,20 +415,28 @@ function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdat
     revisions.set(section.id, after);
     if (before === undefined || before.version === after.version) continue;
     const move = moveReviewThreads(before, after);
-    annotations = annotations.map(move);
-    lineComments = lineComments.map(move);
+    const checkpoints = savedAnnotationAnchors(baselines.values(), section.id);
+    const annotationsByPath = new Map<string, ReviewAnnotation[]>();
+    for (const annotation of annotations) {
+      if (annotation.sectionId !== section.id || annotation.archived || checkpoints.has(annotation.id)) continue;
+      const items = annotationsByPath.get(annotation.path) ?? [];
+      items.push(annotation);
+      annotationsByPath.set(annotation.path, items);
+    }
     const previousFiles = new Map(before.files.map((file) => [file.path, file]));
     const currentFiles = new Map(after.files.map((file) => [file.path, file]));
     for (const change of changedFiles(before, after)) {
       const key = reviewFileKey(change);
       const previous = previousFiles.get(change.path);
       const current = currentFiles.get(change.path);
+      const anchors = annotationsByPath.get(change.path)?.map((annotation) => annotationAnchorSchema.parse(annotation));
       const baseline: PendingFileBaseline = baselines.get(key) ?? {
         sectionId: change.sectionId,
         path: change.path,
         // Reviews saved before hunk tracking may already have an unknown pending baseline.
         version: pending.has(key) ? undefined : previous?.version ?? null,
         hunks: pending.has(key) ? undefined : previous?.hunks,
+        ...(previous !== undefined && anchors?.length ? { file: previous, annotationAnchors: anchors } : {}),
       };
       const hunks = changedHunks(baseline.hunks, current?.hunks);
       if (baseline.version === (current?.version ?? null)) {
@@ -409,6 +449,19 @@ function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdat
       notices.delete(key);
       notices.set(key, { ...change, hunks, id: randomUUID() });
     }
+    // Re-evaluate pending explanations from the version their text describes. This also
+    // restores their original anchors when a file or hunk returns before review.
+    annotations = annotations.map((annotation) => {
+      const checkpoint = checkpoints.get(annotation.id);
+      if (checkpoint === undefined) return move(annotation);
+      const { file, anchor } = checkpoint;
+      return move({
+        ...annotation, path: file.path, side: anchor.side,
+        startLine: anchor.startLine, endLine: anchor.endLine,
+        outdated: anchor.outdated, replacement: anchor.replacement, archived: undefined,
+      }, file);
+    });
+    lineComments = lineComments.map((comment) => move(comment));
   }
   return {
     ...review,
@@ -429,14 +482,18 @@ async function priorSource(
 ): Promise<SectionRevision | undefined> {
   if (section === undefined) return;
   const saved = revisionFor(review, section.id);
-  if (saved !== undefined || (section.source.kind !== "pull-request" && section.source.kind !== "patch")) return saved;
-  return captureSource(directory, section).catch(() => undefined);
+  if (hasHunkRevisions(saved) || (section.source.kind !== "pull-request" && section.source.kind !== "patch")) return saved;
+  return captureSource(directory, section, saved).catch(() => saved);
 }
 
 export function pendingReviewRevision(review: AiReviewDocument): string {
+  const pending = new Set(review.pendingChanges?.map(reviewFileKey));
   return versionOf(JSON.stringify([
     review.pendingChanges ?? [],
     review.sections.map(({ id, revision }) => [id, revision]),
+    review.annotations.filter((annotation) => !annotation.archived && pending.has(reviewFileKey(annotation)))
+      .map(({ id, path, side, startLine, endLine, replacement, title, body, outdated }) =>
+        [id, path, side, startLine, endLine, replacement, title, body, outdated]),
   ]));
 }
 
@@ -578,7 +635,9 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
       sections,
       sourceRevisions,
       pendingChanges: replace ? undefined : existing?.pendingChanges,
-      pendingFileBaselines: replace ? undefined : existing?.pendingFileBaselines,
+      pendingFileBaselines: replace ? undefined : discardEditedAnchors(
+        existing?.pendingFileBaselines, new Set(builtIncoming.map(({ id }) => id)),
+      ),
       fileUpdates: replace ? undefined : existing?.fileUpdates,
       annotations,
       lineComments: existing?.lineComments ?? [],
@@ -596,11 +655,83 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
   });
 }
 
+function overlappingExplanation(
+  file: SectionRevision["files"][number] | undefined,
+  previous: ReviewAnnotation,
+  next: ReviewAnnotation,
+): boolean {
+  if (previous.archived || reviewFileKey(previous) !== reviewFileKey(next)) return false;
+  const range = previous.replacement ?? (previous.outdated ? undefined : previous);
+  return range !== undefined && rangesOverlap(file, range, next);
+}
+
+function validateReconciliation(
+  review: StoredReview,
+  incoming: readonly { annotation: ReviewAnnotation; mergeIds: readonly string[] }[],
+  removeIds: readonly string[],
+): void {
+  const pending = new Map(review.pendingChanges?.map((file) => [reviewFileKey(file), file]));
+  const sourceFiles = new Map(review.sourceRevisions?.flatMap(({ sectionId, files }) =>
+    files.map((file) => [reviewFileKey({ sectionId, path: file.path }), file] as const),
+  ));
+  const saved = new Map(review.annotations.map((annotation) => [annotation.id, annotation]));
+  const upsertIds = new Set(incoming.map(({ annotation }) => annotation.id));
+  const removed = new Set(removeIds);
+  if (upsertIds.size !== incoming.length) throw new Error("Apply each explanation ID once.");
+  for (const id of removed) {
+    const annotation = saved.get(id);
+    const key = annotation === undefined ? undefined : reviewFileKey(annotation);
+    const file = key === undefined ? undefined : pending.get(key);
+    const confirmedDiff = key !== undefined && sourceFiles.get(key)?.changes != null;
+    if (file === undefined || !(file.removed || (annotation?.outdated && confirmedDiff)) || upsertIds.has(id)) {
+      throw new Error("Only outdated explanations for files in the pending review update may be removed.");
+    }
+  }
+  for (const [index, { annotation, mergeIds }] of incoming.entries()) {
+    const key = reviewFileKey(annotation);
+    const file = sourceFiles.get(key);
+    const original = saved.get(annotation.id);
+    const change = pending.get(key);
+    if (change === undefined || change.removed || original?.archived ||
+      (original !== undefined && reviewFileKey(original) !== key)) {
+      throw new Error("Apply new or revised explanations to files in the pending review update.");
+    }
+    if (annotation.startLine !== undefined && file?.changes == null) {
+      throw new Error("An explanation needs an available patch to anchor it to a line.");
+    }
+    if (mergeIds.length > 0 && original === undefined) {
+      throw new Error("Reuse one existing explanation ID as the target of the synthesis.");
+    }
+    if (original !== undefined && (!original.outdated || original.replacement !== undefined) &&
+      !overlappingExplanation(file, original, annotation)) {
+      throw new Error("Reuse an explanation ID for the same code or its replacement.");
+    }
+    for (const id of mergeIds) {
+      const other = saved.get(id);
+      if (other === undefined || other.archived || upsertIds.has(id) || removed.has(id) ||
+        reviewFileKey(other) !== key || (!overlappingExplanation(file, other, annotation) &&
+          !(other.outdated && other.replacement === undefined))) {
+        throw new Error("Merge only related explanations from the same file into the rewritten explanation.");
+      }
+      removed.add(id);
+    }
+    const duplicate = review.annotations.find((other) =>
+      other.id !== annotation.id && !upsertIds.has(other.id) && !mergeIds.includes(other.id) &&
+      overlappingExplanation(file, other, annotation),
+    );
+    if (duplicate !== undefined) {
+      throw new Error(`Explanation ${duplicate.id} overlaps this range. Reuse its ID or include it in mergeAnnotationIds and write one synthesized explanation.`);
+    }
+    if (incoming.slice(index + 1).some(({ annotation: other }) => overlappingExplanation(file, annotation, other))) {
+      throw new Error("Write one synthesized explanation for each overlapping range.");
+    }
+  }
+}
+
 export async function updateAiReview(input: UpdateReviewInput): Promise<AiReviewDocument> {
   if (input.reviewedRevision !== undefined) {
-    if (input.reviewId === undefined || input.workspaceDirectory === undefined ||
-      input.upsertSections?.length || input.removeAnnotationIds?.length) {
-      throw new Error("Apply the reviewed revision without replacing review sources or removing explanations.");
+    if (input.reviewId === undefined || input.workspaceDirectory === undefined || input.upsertSections?.length) {
+      throw new Error("Apply the reviewed revision without replacing review sources.");
     }
     const { errors } = await refreshAiReview({
       workspaceId: input.workspaceId,
@@ -609,6 +740,8 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
       scope: "all",
     });
     if (errors.length > 0) throw new Error(errors.join("\n"));
+  } else if (input.upsertAnnotations?.some(({ mergeAnnotationIds }) => mergeAnnotationIds?.length)) {
+    throw new Error("Read the pending review update and pass reviewedRevision before merging explanations.");
   }
   return withWorkspaceLock(input.workspaceId, async () => {
     const now = Date.now();
@@ -628,18 +761,6 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
 
     if (input.reviewedRevision !== undefined && pendingReviewRevision(previous) !== input.reviewedRevision) {
       throw new Error("The code changed after this revision was read. Call code_review_read_updates again.");
-    }
-    if (input.reviewedRevision !== undefined) {
-      const files = new Set(previous.pendingChanges?.map(reviewFileKey));
-      const byId = new Map(previous.annotations.map((annotation) => [annotation.id, annotation]));
-      for (const annotation of input.upsertAnnotations ?? []) {
-        const existing = annotation.id === undefined ? undefined : byId.get(annotation.id);
-        const path = normalizePath(annotation.path);
-        if (!files.has(reviewFileKey({ sectionId: annotation.sectionId, path })) ||
-          (existing !== undefined && !files.has(reviewFileKey(existing)))) {
-          throw new Error("Apply new or revised explanations to files in the pending review update.");
-        }
-      }
     }
     const sourceUpdates = new Map<string, ReviewSection>();
     for (const section of input.upsertSections ?? []) {
@@ -661,14 +782,23 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
     const fileUpdates = new Map(existing.fileUpdates?.map((file) => [reviewFileKey(file), file]));
     const reviewedFiles = new Map(existing.pendingChanges?.map((file) => [reviewFileKey(file), file]));
 
-    for (const removeId of input.removeAnnotationIds ?? []) {
-      annotationMap.delete(removeId);
+    const incoming = (input.upsertAnnotations ?? []).map((ann) => {
+      const prior = ann.id === undefined ? undefined : annotationMap.get(ann.id.trim());
+      return { annotation: buildAnnotation(ann, now, prior), mergeIds: ann.mergeAnnotationIds ?? [] };
+    });
+    const removeIds = input.removeAnnotationIds ?? [];
+    if (input.reviewedRevision !== undefined) {
+      validateReconciliation(existing, incoming, removeIds);
     }
-
-    for (const annInput of input.upsertAnnotations ?? []) {
-      const prev = annInput.id !== undefined ? annotationMap.get(annInput.id) : undefined;
-      const built = buildAnnotation(annInput, now, prev);
-
+    for (const id of [...removeIds, ...incoming.flatMap(({ mergeIds }) => mergeIds)]) {
+      const annotation = annotationMap.get(id);
+      if (input.reviewedRevision !== undefined && annotation !== undefined) {
+        annotationMap.set(id, archiveAnnotation(annotation));
+      } else {
+        annotationMap.delete(id);
+      }
+    }
+    for (const { annotation: built } of incoming) {
       annotationMap.set(built.id, built);
       const key = reviewFileKey(built);
       const file = reviewedFiles.get(key);
@@ -781,7 +911,9 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
       summary: input.summary ?? existing.summary,
       ...await translationsForSections(existing.sections, previous, input.prMessageTranslations, input.prCommentTranslations),
       pendingChanges: input.reviewedRevision !== undefined ? [] : existing.pendingChanges,
-      pendingFileBaselines: input.reviewedRevision !== undefined ? [] : existing.pendingFileBaselines,
+      pendingFileBaselines: input.reviewedRevision !== undefined ? [] : discardEditedAnchors(
+        existing.pendingFileBaselines, new Set([...removeIds, ...incoming.map(({ annotation }) => annotation.id)]),
+      ),
       fileUpdates: [...fileUpdates.values()],
       annotations: [...annotationMap.values()],
       lineComments: [...lineCommentMap.values()],

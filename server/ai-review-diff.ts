@@ -668,6 +668,7 @@ export function parseRawUnifiedPatch(
 interface PullFileContent extends PullReviewFile {
   rawPatch?: string | undefined;
   complete: boolean;
+  baseVersion?: string | undefined;
 }
 
 async function pullReviewFiles(
@@ -683,7 +684,7 @@ export async function pullReviewContent(
   source: PullRequestSource,
   commitHash?: string,
 ): Promise<PullFileContent[]> {
-  const { files, fullPatch } = await loadPullReviewFiles(source, commitHash);
+  const { files, fullPatch, baseCommit } = await loadPullReviewFiles(source, commitHash);
   const fullByPath = new Map<string, { rawPatch: string; diff: UnhighlightedDiff }>();
   if (fullPatch !== undefined) {
     for (const block of splitUnifiedPatch(fullPatch)) {
@@ -694,16 +695,18 @@ export async function pullReviewContent(
     }
   }
   return files.map((file) => {
+    const baseVersion = file.fileStatus === "added" && file.previousPath === undefined ? "absent"
+      : baseCommit === undefined ? undefined : `${baseCommit}:${file.previousPath ?? file.path}`;
     const full = fullByPath.get(file.path);
     if (
       full !== undefined &&
       full.diff.added === file.added &&
       full.diff.removed === file.removed
     ) {
-      return { ...file, rawPatch: full.rawPatch, complete: true };
+      return { ...file, rawPatch: full.rawPatch, complete: true, baseVersion };
     }
-    if (hasCompletePatch(file)) return { ...file, rawPatch: file.patch, complete: true };
-    return { ...file, complete: false };
+    if (hasCompletePatch(file)) return { ...file, rawPatch: file.patch, complete: true, baseVersion };
+    return { ...file, complete: false, baseVersion };
   });
 }
 
@@ -1000,6 +1003,7 @@ export interface ReviewSourceFile {
   path: string;
   previousPath?: string | undefined;
   version: string;
+  baseVersion?: string | undefined;
   hunks?: UnhighlightedDiff["hunks"] | undefined;
 }
 
@@ -1013,19 +1017,26 @@ export async function readReviewSourceFiles(
   const storedFileIncluded = (path: string) => included(path) &&
     (section.files === undefined || section.files.length === 0 || section.files.includes(path));
   if (section.source.kind === "pull-request") {
-    return (await pullReviewContent(section.source)).filter(({ path }) => storedFileIncluded(path)).map((file) => ({
-      path: file.path,
-      previousPath: file.previousPath,
-      version: versionOf(JSON.stringify(file)),
-      hunks: pullFileDiff(file)?.hunks,
-    }));
+    return (await pullReviewContent(section.source)).filter(({ path }) => storedFileIncluded(path)).map((file) => {
+      const diff = pullFileDiff(file);
+      const { baseVersion, ...patch } = file;
+      return {
+        path: file.path,
+        previousPath: file.previousPath,
+        version: versionOf(JSON.stringify(patch)),
+        baseVersion,
+        hunks: diff !== undefined && textDiffKinds.has(diff.kind) &&
+          (file.rawPatch !== undefined || file.fileStatus === "renamed") ? diff.hunks : undefined,
+      };
+    });
   }
   if (section.source.kind === "patch") {
-    return suppliedFiles(section.source).filter(({ path }) => storedFileIncluded(path)).map(({ path, diff }) => ({
+    return suppliedFiles(section.source).filter(({ path }) => storedFileIncluded(path)).map(({ path, diff, fileStatus }) => ({
       path,
       previousPath: diff.renamedFrom,
       version: diff.version,
-      hunks: diff.hunks,
+      baseVersion: fileStatus === "added" ? "absent" : undefined,
+      hunks: textDiffKinds.has(diff.kind) ? diff.hunks : undefined,
     }));
   }
   const { location, baseArgs, entries } = await sectionGitChanges(workspaceDirectory, section, undefined, undefined);
@@ -1038,7 +1049,11 @@ export async function readReviewSourceFiles(
         path: entry.displayPath,
         previousPath: entry.renamedFrom === undefined ? undefined : sectionPath(location.prefix, entry.renamedFrom),
         version: diff.version,
-        hunks: diff.hunks,
+        baseVersion: entry.fileStatus === "added" ? "absent" : diff.kind === "text"
+          ? versionOf(JSON.stringify(diff.hunks.flatMap(({ lines }) =>
+            lines.filter(({ kind }) => kind !== "added").map(({ text, newline }) => [text, newline]),
+          ))) : undefined,
+        hunks: textDiffKinds.has(diff.kind) ? diff.hunks : undefined,
       };
     })));
   }

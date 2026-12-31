@@ -16,6 +16,7 @@ const commentSchema = z.object({
 const lineNumber = z.int().positive().nullable().optional();
 const side = z.enum(["LEFT", "RIGHT"]).nullable().optional();
 const reviewCommentSchema = commentSchema.extend({
+  pull_request_review_id: z.int().positive().nullable().optional(),
   path: z.string(),
   subject_type: z.enum(["file", "line"]).optional(),
   line: lineNumber,
@@ -84,8 +85,10 @@ export async function fetchPrComments(
       if (comment === undefined) return;
       const parent = item.in_reply_to_id !== undefined ? byId.get(item.in_reply_to_id) : undefined;
       const location = parent ?? item;
+      const reviewSummaryId = item.pull_request_review_id ?? parent?.pull_request_review_id;
+      const review = reviewSummaryId == null ? {} : { reviewSummaryId: `review-${reviewSummaryId}` };
       const replyTo = item.in_reply_to_id === undefined ? {} : { replyTo: `inline-${item.in_reply_to_id}` };
-      if (location.subject_type === "file") return { ...comment, ...replyTo, path: location.path };
+      if (location.subject_type === "file") return { ...comment, ...replyTo, ...review, path: location.path };
 
       const outdated = location.line == null || location.position === null;
       const endLine = outdated ? location.original_line ?? location.line : location.line;
@@ -93,6 +96,7 @@ export async function fetchPrComments(
       return {
         ...comment,
         ...replyTo,
+        ...review,
         path: location.path,
         side: location.side === "LEFT" ? "old" : "new",
         ...(endLine != null ? {

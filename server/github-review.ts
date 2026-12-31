@@ -352,7 +352,11 @@ export async function refreshPullReview(source: PullRequestSource): Promise<Pull
 
 export async function readPrComments({ snapshotId }: RpcInput<typeof aiReviewPrCommentsRpc>): Promise<RpcOutput<typeof aiReviewPrCommentsRpc>> {
   const snapshot = await loadPullReview(snapshotId);
-  return { comments: snapshot.comments ?? [], error: snapshot.commentsError };
+  return {
+    comments: snapshot.comments ?? [],
+    message: { title: snapshot.title, description: snapshot.description },
+    error: snapshot.commentsError,
+  };
 }
 
 const commitFilesSchema = z.object({
@@ -387,15 +391,27 @@ async function fetchCommitFiles(
   return { files, ...(fullPatch !== undefined ? { fullPatch } : {}) };
 }
 
+function linearPullBase(snapshot: PullReviewSnapshot): string | undefined {
+  const { commits, totalCommits, headSha } = snapshot;
+  if (commits.length !== totalCommits || commits.at(-1)?.hash !== headSha) return undefined;
+  // A complete linear PR history starts immediately after its merge base.
+  // The current tip of the target branch can have advanced beyond that point.
+  const base = commits[0]?.parents?.[0];
+  if (base === undefined) return undefined;
+  return commits.every(({ parents }, i) =>
+    parents?.length === 1 && parents[0] === (i === 0 ? base : commits[i - 1]?.hash),
+  ) ? base : undefined;
+}
+
 export async function loadPullReviewFiles(
   source: PullRequestSource,
   commitHash?: string,
   request = githubRequest,
-): Promise<CommitFiles> {
+): Promise<CommitFiles & { baseCommit?: string | undefined }> {
   const snapshot = await loadPullReview(source.snapshotId);
   if (snapshot.url !== parsePullRequestUrl(source.url).url)
     throw new Error("The PR URL does not match its saved snapshot.");
-  if (commitHash === undefined) return snapshot;
+  if (commitHash === undefined) return { ...snapshot, baseCommit: linearPullBase(snapshot) };
   if (!snapshot.commits.some((commit) => commit.hash === commitHash))
     throw new Error("This commit is not in the saved pull request.");
   const key = `${versionOf(snapshot.url)}-${sha.parse(commitHash)}`;

@@ -176,9 +176,12 @@ export function ReviewNavigator({
     const pendingByPath = new Map(pendingChanges.map((change) => [change.path, change]));
     const remote = prComments.get(section.id) ?? [];
     const sectionFiles = new Map((data?.files ?? []).map((file): [string, ReviewFile] => [file.path, file]));
+    const sectionAnnotations = review.annotations.filter((ann) => ann.sectionId === section.id &&
+      (!ann.archived || ann.replies.length > 0 ||
+        drafts.some(({ annotationId }) => annotationId === ann.id)));
     const historical = inCommit ? [] : [
       ...pendingChanges.map(({ path }) => path),
-      ...review.annotations.filter((ann) => ann.sectionId === section.id && ann.outdated === true).map(({ path }) => path),
+      ...sectionAnnotations.filter((ann) => ann.outdated === true).map(({ path }) => path),
       ...review.lineComments.filter((comment) => comment.sectionId === section.id && comment.outdated === true).map(({ path }) => path),
       ...remote.flatMap(({ path }) => path === undefined ? [] : [path]),
     ];
@@ -188,9 +191,8 @@ export function ReviewNavigator({
     }
     const directory = data?.directory ?? workspaceDirectory;
     for (const file of sectionFiles.values()) {
-      const anns = review.annotations.filter(
-        (ann) => ann.sectionId === section.id && ann.path === file.path,
-      );
+      const anns = sectionAnnotations.filter((ann) => ann.path === file.path);
+      const activeAnns = anns.filter(({ archived }) => !archived);
       const comments = review.lineComments.filter(
         (comment) => comment.sectionId === section.id && comment.path === file.path,
       );
@@ -202,9 +204,9 @@ export function ReviewNavigator({
         scope: commitScope(section, gitOverrides[section.id]),
         scopeDepth: directory.split(/[\\/]/u).length,
         whitelisted: section.files?.includes(file.path) === true,
-        count: anns.length + comments.length,
+        count: activeAnns.length + comments.length,
         resolvedCount:
-          anns.filter((ann) => ann.resolved).length +
+          activeAnns.filter((ann) => ann.resolved).length +
           comments.filter((comment) => comment.resolved === true).length,
         unread:
           unreadDiffs.get(section.id)?.has(file.path) === true ||

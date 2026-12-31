@@ -21,14 +21,12 @@ export function fittedWidth(fitting: number, panel: number, tab?: SidebarTab): n
   return tab === "commits" ? Math.min(fitting, Math.floor(panel / 2)) : fitting;
 }
 
-// Where on the page a drag of the separator started, and the file list's width then.
+// Pointer position and panel size at the start of a drag.
 export interface DragStart {
-  x: number;
-  width: number;
+  position: number;
+  size: number;
 }
 
-// The width wanted as a drag reaches `x` on the page: the width at its start and how far it's gone,
-// or the width as it is without a drag.
-export function draggedWidth(start: DragStart | null, width: number, x: number): number {
-  return start === null ? width : start.width + x - start.x;
+export function draggedSize(start: DragStart | null, size: number, position: number): number {
+  return start === null ? size : start.size + position - start.position;
 }

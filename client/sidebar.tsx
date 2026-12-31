@@ -248,7 +248,7 @@ export function Sidebar(props: SidebarProps): ReactElement {
       </View>
       {look.listed ? (
         <Separator
-          width={width}
+          size={width}
           onResize={onResize}
           onResized={onResized}
           onFit={onFit}

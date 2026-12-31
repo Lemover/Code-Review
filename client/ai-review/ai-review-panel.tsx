@@ -376,6 +376,7 @@ function OverviewTab({
   onOpenPrUrl,
   onJumpToAnnotation,
   onRequestPrMessageTranslation,
+  availableHeight,
   theme,
 }: {
   review: AiReviewDocument;
@@ -385,6 +386,7 @@ function OverviewTab({
   onOpenPrUrl: (url: string) => void;
   onJumpToAnnotation: (sectionId: string, path: string, annotationId: string) => void;
   onRequestPrMessageTranslation: (snapshotId: string, commentKeys: readonly string[]) => Promise<void>;
+  availableHeight: number;
   theme: PluginTheme;
 }): ReactElement {
   const fonts = useContext(FontSizesContext);
@@ -538,6 +540,7 @@ function OverviewTab({
         review={review}
         discussions={prDiscussions}
         onRequestTranslation={onRequestPrMessageTranslation}
+        availableHeight={availableHeight}
         theme={theme}
       />
 
@@ -718,6 +721,7 @@ export function AiReviewPanel({
   const explanationPlacement = explanationPlacementOverride ?? defaultExplanationPlacement;
   const effectiveHideWhitespace = hideWhitespaceOverride ?? hideWhitespace;
   const [globalSummaryOpen, setGlobalSummaryOpen] = useState(false);
+  const [reviewMainHeight, setReviewMainHeight] = useState(0);
   const [globalDockOpen, setGlobalDockOpen] = useState(false);
   const globalInputRef = useRef<NativeTextInput>(null);
   const [activeReplyAnnotationId, setActiveReplyAnnotationId] = useState<string | null>(null);
@@ -1452,7 +1456,9 @@ export function AiReviewPanel({
       }
       await paseo.agents.ref(targetId).send([
         `Update Code Review \`${review.id}\` using \`code_review_read_updates\`. Follow all pages and focus on the pending hunks.`,
-        "Keep the full review, including previous explanations and discussions. Reuse annotation IDs where an explanation needs revision.",
+        "Keep the full review and its unrelated explanations and discussions.",
+        "If an earlier explanation and the new diff cover the same code, write one new explanation that integrates the useful prior reasoning with the current behavior. Reuse an existing ID and list any other explanations it supersedes in mergeAnnotationIds.",
+        "Remove outdated explanations only when their code is confirmed gone without replacement. Preserve uncertain anchors.",
         "Apply the result with code_review_update using the returned reviewedRevision. Update the summary if the changes affect it.",
       ].join("\n"), { activeTurnBehavior: "queue" });
       toast.show("Incremental review requested.", { variant: "success" });
@@ -2434,7 +2440,7 @@ export function AiReviewPanel({
             />
             {showNavigation && !compact ? (
               <Separator
-                width={sidebarWidth}
+                size={sidebarWidth}
                 onResize={(width) => setWantedSidebarWidth(clampSidebarWidth(width))}
                 onResized={(width) => setWantedSidebarWidth(clampSidebarWidth(width))}
                 onFit={() => setWantedSidebarWidth(null)}
@@ -2442,7 +2448,10 @@ export function AiReviewPanel({
               />
             ) : null}
             {compact && showNavigation ? null : (
-              <View style={styles.reviewMain}>
+              <View
+                style={styles.reviewMain}
+                onLayout={({ nativeEvent }) => setReviewMainHeight(nativeEvent.layout.height)}
+              >
                 {effectiveTab === OVERVIEW_TAB || activeSection === undefined ? (
                   <OverviewTab
                     review={activeReview}
@@ -2455,6 +2464,7 @@ export function AiReviewPanel({
                       jumpToDiscussion(sectionId, path, `ann:${annotationId}`);
                     }}
                     onRequestPrMessageTranslation={requestPrMessageTranslation}
+                    availableHeight={reviewMainHeight}
                     theme={theme}
                   />
                 ) : (
@@ -2475,8 +2485,8 @@ export function AiReviewPanel({
                       review={activeReview}
                       discussions={prDiscussions}
                       onRequestTranslation={requestPrMessageTranslation}
+                      availableHeight={reviewMainHeight}
                       theme={theme}
-                      scrollBody
                     />
                     <ActiveReplyContext value={activeReplyValue}>
                       <SectionDiffView

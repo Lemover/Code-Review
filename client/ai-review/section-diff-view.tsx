@@ -1870,8 +1870,9 @@ export function SectionDiffView({
   }, [selectedFile, selectedCommitHash, section.id, scrollRequest, mainScrollId]);
 
   const sectionAnnotations = useMemo(
-    () => review.annotations.filter((ann) => ann.sectionId === section.id),
-    [review.annotations, section.id],
+    () => review.annotations.filter((ann) => ann.sectionId === section.id &&
+      (!ann.archived || ann.replies.length > 0 || draftTextOf(ann.id).trim().length > 0)),
+    [review.annotations, section.id, draftTextOf],
   );
 
   const sectionComments = useMemo(

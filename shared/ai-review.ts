@@ -73,6 +73,13 @@ export const threadReplySchema = z.object({
 
 export type ThreadReply = z.infer<typeof threadReplySchema>;
 
+export const reviewLineRangeSchema = z.object({
+  side: z.enum(["old", "new"]),
+  startLine: positiveLine,
+  endLine: positiveLine,
+});
+export type ReviewLineRange = z.infer<typeof reviewLineRangeSchema>;
+
 export const reviewAnnotationSchema = z.object({
   id: z.string().min(1),
   sectionId: z.string().min(1),
@@ -89,6 +96,8 @@ export const reviewAnnotationSchema = z.object({
   updatedAt: z.int(),
   replies: z.array(threadReplySchema),
   outdated: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  replacement: reviewLineRangeSchema.optional(),
 });
 
 export type ReviewAnnotation = z.infer<typeof reviewAnnotationSchema>;
@@ -136,6 +145,7 @@ export const prCommentSchema = z.object({
   body: z.string(),
   createdAt: z.string(),
   replyTo: z.string().optional(),
+  reviewSummaryId: z.string().optional(),
   path: z.string().optional(),
   side: z.enum(["old", "new"]).optional(),
   startLine: positiveLine.optional(),
@@ -242,7 +252,11 @@ export const aiReviewRefreshRpc = defineRpc({
 export const aiReviewPrCommentsRpc = defineRpc({
   name: "ai-review.pr-comments",
   input: z.object({ snapshotId: pullRequestSnapshotIdSchema }),
-  output: z.object({ comments: z.array(prCommentSchema), error: z.string().optional() }),
+  output: z.object({
+    comments: z.array(prCommentSchema),
+    message: z.object({ title: z.string(), description: z.string() }).optional(),
+    error: z.string().optional(),
+  }),
 });
 
 export const aiReviewWatchRpc = defineSubscription({

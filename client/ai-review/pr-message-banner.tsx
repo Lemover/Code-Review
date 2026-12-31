@@ -4,26 +4,35 @@ import type { ReactElement } from "react";
 import { useContext, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
-import type { AiReviewDocument } from "../../shared/ai-review";
+import type { AiReviewDocument, PrComment } from "../../shared/ai-review";
 import { FontSizesContext } from "../fonts";
+import { Separator } from "../separator";
 import { PrCommentList, type PrDiscussion } from "./pr-comments";
+
+const defaultHeight = 220;
 
 export function PrMessageBanner({
   review,
   discussions,
   onRequestTranslation,
   theme,
-  scrollBody = false,
+  availableHeight,
 }: {
   review: AiReviewDocument;
   discussions: ReadonlyMap<string, PrDiscussion>;
   onRequestTranslation: (snapshotId: string, commentKeys: readonly string[]) => Promise<void>;
   theme: PluginTheme;
-  scrollBody?: boolean;
+  availableHeight: number;
 }): ReactElement | null {
   const fonts = useContext(FontSizesContext);
   const [expanded, setExpanded] = useState(false);
   const [requesting, setRequesting] = useState<string | null>(null);
+  const [wantedHeight, setWantedHeight] = useState<number | null>(null);
+  const [bodyHeight, setBodyHeight] = useState(0);
+  const maxHeight = availableHeight > 0 ? Math.floor(availableHeight * 0.65) : defaultHeight;
+  const minHeight = Math.min(80, maxHeight);
+  const clampHeight = (height: number) => Math.max(minHeight, Math.min(maxHeight, height));
+  const resize = (height: number) => setWantedHeight(clampHeight(height));
   const sources = useMemo(() => {
     const bySnapshot = new Map<string, string>();
     for (const { source } of review.sections) {
@@ -48,7 +57,6 @@ export function PrMessageBanner({
         },
         label: { fontSize: fonts.small, fontWeight: "700", color: theme.colors.accent },
         preview: { flex: 1, fontSize: fonts.small, color: theme.colors.foregroundMuted },
-        scroll: { maxHeight: 220 },
         body: { paddingHorizontal: 14, paddingBottom: 10, gap: 12 },
         message: { gap: 4 },
         title: { fontSize: fonts.text, fontWeight: "700", color: theme.colors.foreground },
@@ -66,6 +74,7 @@ export function PrMessageBanner({
   const preview =
     sources.length === 1 && firstSnapshotId !== undefined
       ? review.prMessageTranslations?.[firstSnapshotId]?.title
+        ?? discussions.get(firstSnapshotId)?.message?.title
       : undefined;
   const body = expanded ? (
     <View style={styles.body}>
@@ -73,19 +82,19 @@ export function PrMessageBanner({
         const translation = review.prMessageTranslations?.[snapshotId];
         const discussion = discussions.get(snapshotId);
         const comments = discussion?.comments ?? [];
+        const message = translation ?? discussion?.message;
+        const inlineByReview = new Map<string, PrComment[]>();
+        for (const comment of comments) {
+          if (comment.path === undefined || comment.reviewSummaryId === undefined) continue;
+          const inline = inlineByReview.get(comment.reviewSummaryId) ?? [];
+          inline.push(comment);
+          inlineByReview.set(comment.reviewSummaryId, inline);
+        }
         const missing = comments.filter(({ translationKey }) => review.prCommentTranslations?.[translationKey] === undefined);
         const prLabel = url.replace("https://github.com/", "").replace("/pull/", "#");
         return (
           <View key={snapshotId} style={styles.message}>
             {sources.length > 1 ? <Text style={styles.context}>{prLabel}</Text> : null}
-            {translation !== undefined ? (
-              <>
-                <Text style={styles.title}>{translation.title}</Text>
-                {translation.description.trim().length > 0 ? (
-                  <Markdown>{translation.description}</Markdown>
-                ) : null}
-              </>
-            ) : null}
             {translation === undefined || missing.length > 0 ? (
               <Pressable
                 accessibilityRole="button"
@@ -102,9 +111,15 @@ export function PrMessageBanner({
                 </Text>
               </Pressable>
             ) : null}
+            {message !== undefined ? (
+              <>
+                <Text style={styles.title}>{message.title}</Text>
+                {message.description.trim().length > 0 ? <Markdown>{message.description}</Markdown> : null}
+              </>
+            ) : null}
             {discussion?.error !== undefined ? <Text style={styles.context}>{discussion.error}</Text> : null}
             <PrCommentList comments={comments.filter(({ path }) => path === undefined)}
-              translations={review.prCommentTranslations} theme={theme} />
+              translations={review.prCommentTranslations} inlineByReview={inlineByReview} theme={theme} />
           </View>
         );
       })}
@@ -132,7 +147,27 @@ export function PrMessageBanner({
           </Text>
         ) : null}
       </Pressable>
-      {body !== null && scrollBody ? <ScrollView style={styles.scroll}>{body}</ScrollView> : body}
+      {body !== null ? (
+        <>
+          <ScrollView
+            style={wantedHeight === null
+              ? { maxHeight: clampHeight(defaultHeight) }
+              : { height: clampHeight(wantedHeight), flexGrow: 0 }}
+            onLayout={({ nativeEvent }) => setBodyHeight(nativeEvent.layout.height)}
+          >
+            {body}
+          </ScrollView>
+          <Separator
+            size={bodyHeight}
+            resizeHeight
+            accessibilityLabel="PR message height"
+            onResize={resize}
+            onResized={resize}
+            onFit={() => setWantedHeight(null)}
+            theme={theme}
+          />
+        </>
+      ) : null}
     </View>
   );
 }

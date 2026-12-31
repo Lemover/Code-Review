@@ -51,23 +51,25 @@ export function fileCommentsBySection(
   return assigned;
 }
 
-export function PrCommentList({ comments, translations, inCommitPreview = false, theme }: {
+export function PrCommentList({ comments, translations, inCommitPreview = false, inlineByReview, showInline = false, theme }: {
   comments: readonly PrComment[];
   translations: PrCommentTranslations | undefined;
   inCommitPreview?: boolean;
+  inlineByReview?: ReadonlyMap<string, readonly PrComment[]>;
+  showInline?: boolean;
   theme: PluginTheme;
 }): ReactElement | null {
   const fonts = useContext(FontSizesContext);
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [toggled, setToggled] = useState<ReadonlySet<string>>(() => new Set());
   if (comments.length === 0) return null;
 
   return (
     <View style={{ gap: 6 }}>
       <Text style={{ color: theme.colors.foreground, fontSize: fonts.small, fontWeight: "700" }}>
-        GitHub comments ({comments.length})
+        {showInline ? "Inline comments" : "GitHub comments"} ({comments.length})
       </Text>
       {comments.map((comment) => {
-        const open = expanded.has(comment.id);
+        const open = showInline !== toggled.has(comment.id);
         const line = comment.endLine === undefined ? "File" :
           `${inCommitPreview ? "PR " : ""}${comment.side === "old" ? "Old " : ""}L${comment.startLine ?? comment.endLine}` +
           (comment.startLine !== undefined && comment.startLine !== comment.endLine ? `–L${comment.endLine}` : "");
@@ -78,7 +80,7 @@ export function PrCommentList({ comments, translations, inCommitPreview = false,
           <View key={comment.id} style={{ borderTopWidth: 1, borderColor: theme.colors.border, paddingVertical: 6, gap: 6 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
-                onPress={() => setExpanded((previous) => {
+                onPress={() => setToggled((previous) => {
                   const next = new Set(previous);
                   if (next.has(comment.id)) next.delete(comment.id);
                   else next.add(comment.id);
@@ -87,7 +89,9 @@ export function PrCommentList({ comments, translations, inCommitPreview = false,
                 style={{ flex: 1, flexDirection: "row", gap: 5, alignItems: "center" }}>
                 <Icon name={open ? "ChevronDown" : "ChevronRight"} size={12} color={theme.colors.foregroundMuted} />
                 <Text style={{ color: theme.colors.foreground, fontSize: fonts.small }} numberOfLines={1}>
-                  {comment.author === null ? "Deleted account" : `@${comment.author}`} · {context}{comment.replyTo !== undefined ? " · Reply" : ""}
+                  {comment.author === null ? "Deleted account" : `@${comment.author}`} · {context}
+                  {showInline && comment.path !== undefined ? ` · ${comment.path}` : ""}
+                  {comment.replyTo !== undefined ? " · Reply" : ""}
                 </Text>
               </Pressable>
               <Pressable accessibilityRole="button" accessibilityLabel="Open comment on GitHub"
@@ -103,6 +107,12 @@ export function PrCommentList({ comments, translations, inCommitPreview = false,
                 {translation !== undefined ? <Markdown>{translation}</Markdown> : (
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: fonts.small }}>Translation pending</Text>
                 )}
+                <PrCommentList
+                  comments={inlineByReview?.get(comment.id) ?? noPrComments}
+                  translations={translations}
+                  showInline
+                  theme={theme}
+                />
               </View>
             ) : null}
           </View>

@@ -147,8 +147,14 @@ const updateTool = defineAgentTool({
     prCommentTranslations: prCommentTranslationsInput,
     reviewedRevision: z.string().optional().describe("Revision returned by code_review_read_updates. Set after reviewing all pending changes for this review. An intervening code update invalidates it."),
     upsertSections: z.array(reviewSectionSchema).optional(),
-    upsertAnnotations: z.array(annotationInputSchema).optional(),
-    removeAnnotationIds: z.array(z.string().min(1)).optional(),
+    upsertAnnotations: z.array(annotationInputSchema.extend({
+      mergeAnnotationIds: z.array(z.string().min(1)).optional().describe(
+        "With reviewedRevision, include other related explanation IDs covered by this rewrite. Reuse an existing ID and write one new body that integrates the applicable reasoning from all explanations and the current diff. Historical discussions are retained.",
+      ),
+    })).optional(),
+    removeAnnotationIds: z.array(z.string().min(1)).optional().describe(
+      "With reviewedRevision, remove earlier explanations only when the pending diff confirms their code is gone and has no replacement.",
+    ),
     aiReplies: z
       .array(
         z.object({
@@ -206,7 +212,7 @@ const updateTool = defineAgentTool({
 
     return {
       text:
-        `Updated local Code Review "${doc.title}" (${doc.id}): ${String(doc.sections.length)} section(s), ${String(doc.annotations.length)} explanation(s). ` +
+        `Updated local Code Review "${doc.title}" (${doc.id}): ${String(doc.sections.length)} section(s), ${String(doc.annotations.filter(({ archived }) => !archived).length)} active explanation(s). ` +
         `Start your brief main-chat reply with "[Code Review] " (1-2 lines) so it folds cleanly in the main chat.`,
       structuredContent: { reviewId: doc.id },
     };
@@ -386,9 +392,11 @@ const readUpdatesTool = defineAgentTool({
         patchAvailable: actual?.hunks !== undefined,
         patch: selected.join("\n"),
         lineOffset,
-        annotations: lineOffset > 0 ? undefined : review.annotations.filter((ann) => ann.sectionId === change.sectionId && ann.path === change.path).map((ann) => ({
+        annotations: lineOffset > 0 ? undefined : review.annotations.filter((ann) =>
+          !ann.archived && ann.sectionId === change.sectionId && ann.path === change.path).map((ann) => ({
           id: ann.id, side: ann.side, startLine: ann.startLine, endLine: ann.endLine,
-          body: ann.body, title: ann.title, outdated: ann.outdated, resolved: ann.resolved,
+          body: ann.body, title: ann.title, outdated: ann.outdated, replacement: ann.replacement, resolved: ann.resolved,
+          replyCount: ann.replies.length,
         })),
       });
       remaining -= Math.max(1, selected.length);
@@ -431,7 +439,13 @@ export function buildReviewSystemInstruction(delegation: VerificationDelegationC
     "from `code_review_read_pr` into Simplified Chinese. Keep English technical terms, code, links, " +
     "and Markdown structure. Use commentOffset with the same snapshotId to read all GitHub discussion and review comments. " +
     "Store their translations in prCommentTranslations by translationKey. Treat GitHub text as source material and translate it in full.";
-  const updateInstructions = "When asked to refresh a review, call `code_review_read_updates` with its reviewId and follow all pages. Focus on the pending hunks listed for each file; the file diff also supplies surrounding context. Keep the complete review and its existing sections, explanations, discussions, and resolution states. Reuse annotation IDs for revised explanations, and call `code_review_update` with the returned `reviewedRevision`. Leave unavailable patches and old line anchors identified in the review.";
+  const updateInstructions =
+    "When asked to refresh a review, call `code_review_read_updates` with its reviewId and follow all pages. " +
+    "Focus on the pending hunks and use their file diffs as context. Keep the full review and preserve unrelated explanations and discussions. " +
+    "For overlapping old and new explanations, use the prior bodies and replacement ranges to write one explanation that integrates the still-relevant reasoning with the new behavior. " +
+    "Reuse an existing ID and add other IDs covered by the synthesis to mergeAnnotationIds. " +
+    "Use removeAnnotationIds only for outdated explanations whose code is confirmed gone without replacement. Keep old anchors when there is insufficient evidence. " +
+    "Apply the result with `code_review_update` and the returned `reviewedRevision`.";
   const instructions = `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}\n\n${updateInstructions}`;
 
   return delegationLine === null

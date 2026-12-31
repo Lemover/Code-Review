@@ -429,7 +429,7 @@ export function isLineInAnnotation(
 export function sortedWalkthroughAnnotations(review: AiReviewDocument): ReviewAnnotation[] {
   const sectionOrder = new Map(review.sections.map((sec, idx) => [sec.id, idx] as const));
 
-  return [...review.annotations].toSorted((a, b) => {
+  return review.annotations.filter(({ archived }) => !archived).toSorted((a, b) => {
     const ao = a.order ?? Number.MAX_SAFE_INTEGER;
     const bo = b.order ?? Number.MAX_SAFE_INTEGER;
 
@@ -1286,7 +1286,7 @@ export function detectReviewUpdates(
     if (hasNewAgentReply) {
       newAgentReplyAnnotationIds.push(ann.id);
       updatedAnnotationIds.push(ann.id);
-    } else if (contentChanged) {
+    } else if (!ann.archived && contentChanged) {
       updatedAnnotationIds.push(ann.id);
     }
   }
@@ -1691,15 +1691,15 @@ export function sectionSummaryCounts(
       continue;
     }
 
-    annotations += 1;
-    totalItems += 1;
-
-    const isResolved = ann.resolved && !(unreadAnnotationIds?.has(ann.id) ?? false);
-
-    if (isResolved) {
-      resolvedItems += 1;
-    } else {
-      unresolved += 1;
+    if (!ann.archived) {
+      annotations += 1;
+      totalItems += 1;
+      const isResolved = ann.resolved && !(unreadAnnotationIds?.has(ann.id) ?? false);
+      if (isResolved) {
+        resolvedItems += 1;
+      } else {
+        unresolved += 1;
+      }
     }
 
     for (const rep of ann.replies) {
