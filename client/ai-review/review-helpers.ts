@@ -30,6 +30,7 @@ export interface DraftItem {
   side: "new" | "old";
   startLine?: number | undefined;
   endLine?: number | undefined;
+  outdated?: boolean | undefined;
   annotationId?: string | undefined;
   annotationTitle?: string | undefined;
   annotationExcerpt?: string | undefined;
@@ -182,7 +183,7 @@ export function sectionSourceCacheKey(source: DiffSource): string {
     case "range":
       return `range:${source.from}..${source.to ?? ""}`;
     case "pull-request":
-      return `pull-request:${source.snapshotId}`;
+      return `pull-request:${source.codeRevision ?? source.snapshotId}`;
     case "patch": {
       let hash = 2166136261;
       for (let i = 0; i < source.patch.length; i += 1) {
@@ -194,7 +195,7 @@ export function sectionSourceCacheKey(source: DiffSource): string {
 }
 
 export function commitScope(section: ReviewSection, override?: SectionGitTarget): string {
-  if (section.source.kind === "pull-request") return section.source.snapshotId;
+  if (section.source.kind === "pull-request") return section.source.url;
   if (section.source.kind === "patch" && section.git === undefined && override === undefined) {
     return `patch:${section.id}`;
   }
@@ -358,6 +359,10 @@ export function matchAnnotationsToHunks(
   });
 
   for (const ann of sortedAnns) {
+    if (ann.outdated === true) {
+      unmatchedAnnotations.push(ann);
+      continue;
+    }
     if (ann.startLine === undefined) {
       fileLevel.push(ann);
       continue;
@@ -379,6 +384,10 @@ export function matchAnnotationsToHunks(
   }
 
   for (const cmt of lineComments) {
+    if (cmt.outdated === true) {
+      unmatchedComments.push(cmt);
+      continue;
+    }
     const hunkIdx = findMatchingHunkIndex(spans, cmt.side, cmt.startLine, cmt.endLine);
     const span = hunkIdx === -1 ? undefined : spans[hunkIdx];
 
@@ -407,7 +416,7 @@ export function isLineInAnnotation(
   side: "new" | "old",
   lineNumber: number | undefined,
 ): boolean {
-  if (lineNumber === undefined || ann.startLine === undefined || ann.side !== side) {
+  if (lineNumber === undefined || ann.startLine === undefined || ann.side !== side || ann.outdated === true) {
     return false;
   }
 
@@ -550,6 +559,7 @@ export function draftItemsOf(review: AiReviewDocument): DraftItem[] {
           side: ann.side,
           startLine: ann.startLine,
           endLine: ann.endLine,
+          ...(ann.outdated === true ? { outdated: true } : {}),
           annotationId: ann.id,
           annotationTitle: ann.title,
           annotationExcerpt: firstLineExcerpt(ann.body),
@@ -574,6 +584,7 @@ export function draftItemsOf(review: AiReviewDocument): DraftItem[] {
         side: cmt.side,
         startLine: cmt.startLine,
         endLine: cmt.endLine,
+        ...(cmt.outdated === true ? { outdated: true } : {}),
         commentId: cmt.id,
         body: cmt.body,
         createdAt: cmt.createdAt,
@@ -592,6 +603,7 @@ export function draftItemsOf(review: AiReviewDocument): DraftItem[] {
           side: cmt.side,
           startLine: cmt.startLine,
           endLine: cmt.endLine,
+          ...(cmt.outdated === true ? { outdated: true } : {}),
           commentId: cmt.id,
           commentExcerpt: firstLineExcerpt(cmt.body),
           body: rep.body,
@@ -876,7 +888,7 @@ export function unansweredSentFeedbackOf(
 }
 
 function formatSingleDraftEntry(item: DraftItem): string {
-  const loc = formatLineRange(item.startLine, item.endLine, item.side);
+  const loc = (item.outdated === true ? "Earlier revision · " : "") + formatLineRange(item.startLine, item.endLine, item.side);
   const entryLines: string[] = [];
 
   if (item.kind === "annotation-reply") {
@@ -1254,8 +1266,8 @@ export function detectReviewUpdates(
     const contentChanged =
       old.body !== ann.body ||
       old.title !== ann.title ||
-      old.startLine !== ann.startLine ||
-      old.endLine !== ann.endLine;
+      (old.updatedAt !== ann.updatedAt &&
+        (old.startLine !== ann.startLine || old.endLine !== ann.endLine || old.path !== ann.path));
 
     if (hasNewAgentReply) {
       newAgentReplyAnnotationIds.push(ann.id);

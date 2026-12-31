@@ -13,17 +13,20 @@ import type {
   SectionGitTarget,
   SectionPrLink,
   WorkspaceGitRepo,
+  aiReviewFileLinesRpc,
   aiReviewGitReposRpc,
   aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
   aiReviewSectionFilesRpc,
   aiReviewSectionLinksRpc,
 } from "../shared/ai-review";
+import { largestContents } from "../shared/contents";
 import { collapsed, generatedPaths } from "./collapse";
+import { readContents } from "./contents";
 import { diffOf } from "./diff";
 import { ignoringWhitespace, type Changes } from "./file-changes";
 import { git } from "./git";
-import { highlightedTogether, type UnhighlightedDiff } from "./highlight";
+import { highlightedTogether, highlightFileLines, type UnhighlightedDiff } from "./highlight";
 import { isRename } from "./patch";
 import { remotesConfigured } from "./remotes";
 import { emptyTree } from "./repository";
@@ -33,6 +36,7 @@ import {
   loadPullReview,
   loadPullReviewFiles,
   parsePullRequestUrl,
+  readPullFileBytes,
   type PullRequestSource,
   type PullReviewFile,
 } from "./github-review";
@@ -724,23 +728,9 @@ async function readStoredPullDiff(
             error: "GitHub did not return the complete text diff for this file.",
           };
         }
-        const header =
-          file.fileStatus === "added"
-            ? "--- /dev/null\n+++ b/file"
-            : file.fileStatus === "deleted"
-              ? "--- a/file\n+++ /dev/null"
-              : "--- a/file\n+++ b/file";
-        const raw =
-          file.rawPatch?.startsWith("diff --git ") === true
-            ? file.rawPatch
-            : `${header}\n${file.rawPatch ?? ""}`;
-        const parsed = parseRawUnifiedPatch(raw, hideWhitespace)[0];
-        if (parsed === undefined)
+        const diff = pullFileDiff(file, hideWhitespace);
+        if (diff === undefined)
           return { path: file.path, error: "Unable to parse the GitHub diff." };
-        const diff =
-          file.previousPath !== undefined
-            ? { ...parsed.diff, renamedFrom: file.previousPath }
-            : parsed.diff;
         const prepared = expandedSet.has(file.path) ? diff : collapsed(diff, false);
         return {
           ...(await highlight(prepared, file.path, false)),
@@ -757,6 +747,29 @@ async function readStoredPullDiff(
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+function pullFileDiff(file: PullFileContent, hideWhitespace?: boolean): UnhighlightedDiff | undefined {
+  if (!file.complete) return undefined;
+  const raw = file.rawPatch?.startsWith("diff --git ") === true
+    ? file.rawPatch
+    : `--- ${file.fileStatus === "added" ? "/dev/null" : "a/file"}\n` +
+      `+++ ${file.fileStatus === "deleted" ? "/dev/null" : "b/file"}\n${file.rawPatch ?? ""}`;
+  const diff = parseRawUnifiedPatch(raw, hideWhitespace)[0]?.diff;
+  return diff !== undefined && file.previousPath !== undefined
+    ? { ...diff, renamedFrom: file.previousPath }
+    : diff;
+}
+
+function suppliedFiles(source: Extract<ReviewSection["source"], { kind: "patch" }>, hideWhitespace?: boolean): ParsedPatchFile[] {
+  const contents = new Map(source.fileContents?.map(({ path, text }) => [normalizeRelPath(path), text]));
+  return parseRawUnifiedPatch(source.patch, hideWhitespace).map((file) => {
+    const text = contents.get(file.path);
+    return text === undefined ? file : {
+      ...file,
+      diff: { ...file.diff, version: versionOf(`${file.diff.version}\0${text}`) },
+    };
+  });
 }
 
 async function readPullRequestCommits(
@@ -983,6 +996,176 @@ async function sectionGitChanges(
   return { location, baseArgs, entries: scoped };
 }
 
+export interface ReviewSourceFile {
+  path: string;
+  previousPath?: string | undefined;
+  version: string;
+  hunks?: UnhighlightedDiff["hunks"] | undefined;
+}
+
+// Use the canonical source, independent of whitespace, file expansion, and commit preview settings.
+export async function readReviewSourceFiles(
+  workspaceDirectory: string,
+  section: ReviewSection,
+  paths?: ReadonlySet<string>,
+): Promise<ReviewSourceFile[]> {
+  const included = (path: string) => paths === undefined || paths.has(path);
+  const storedFileIncluded = (path: string) => included(path) &&
+    (section.files === undefined || section.files.length === 0 || section.files.includes(path));
+  if (section.source.kind === "pull-request") {
+    return (await pullReviewContent(section.source)).filter(({ path }) => storedFileIncluded(path)).map((file) => ({
+      path: file.path,
+      previousPath: file.previousPath,
+      version: versionOf(JSON.stringify(file)),
+      hunks: pullFileDiff(file)?.hunks,
+    }));
+  }
+  if (section.source.kind === "patch") {
+    return suppliedFiles(section.source).filter(({ path }) => storedFileIncluded(path)).map(({ path, diff }) => ({
+      path,
+      previousPath: diff.renamedFrom,
+      version: diff.version,
+      hunks: diff.hunks,
+    }));
+  }
+  const { location, baseArgs, entries } = await sectionGitChanges(workspaceDirectory, section, undefined, undefined);
+  const files: ReviewSourceFile[] = [];
+  const picked = entries.filter(({ displayPath }) => included(displayPath));
+  for (let offset = 0; offset < picked.length; offset += 16) {
+    files.push(...await Promise.all(picked.slice(offset, offset + 16).map(async (entry) => {
+      const diff = await readSingleGitDiff(location.repoDir, baseArgs, entry, false);
+      return {
+        path: entry.displayPath,
+        previousPath: entry.renamedFrom === undefined ? undefined : sectionPath(location.prefix, entry.renamedFrom),
+        version: diff.version,
+        hunks: diff.hunks,
+      };
+    })));
+  }
+  return files.sort((a, b) => compareGitHubDiffPath(a.path, b.path));
+}
+
+type FileLinesInput = RpcInput<typeof aiReviewFileLinesRpc>;
+type FileSide = "old" | "new";
+const textDiffKinds = new Set(["text", "whitespace", "mode", "renamed", "unchanged"]);
+
+function checkedFileText(bytes: Buffer): string {
+  if (bytes.length > largestContents) throw new Error("The file is too large to display.");
+  if (bytes.subarray(0, 8000).includes(0)) throw new Error("This file is binary.");
+  return bytes.toString("utf8");
+}
+
+function completePatchText(diff: UnhighlightedDiff, status: FileStatus): string | undefined {
+  if (status !== "added" && status !== "deleted") return undefined;
+  const side = status === "added" ? "new" : "old";
+  let nextLine = 1;
+  const text: string[] = [];
+  for (const hunk of diff.hunks) {
+    const start = side === "new" ? hunk.newStart : hunk.oldStart;
+    const lines = hunk.lines.filter(({ kind }) => kind !== (side === "old" ? "added" : "removed"));
+    if (lines.length === 0) continue;
+    if (start !== nextLine) return undefined;
+    nextLine += lines.length;
+    for (const line of lines) text.push(line.text + (line.newline ? "\n" : ""));
+  }
+  return text.join("");
+}
+
+async function localReviewedText(input: FileLinesInput) {
+  const { location, baseArgs, entries } = await sectionGitChanges(input.workspaceDirectory, input.section, input.gitOverride, input.commitHash);
+  const entry = entries.find(({ displayPath }) => displayPath === input.path);
+  if (entry === undefined) throw new Error("This file is no longer in the selected diff.");
+  const diff = await readSingleGitDiff(location.repoDir, baseArgs, entry, input.hideWhitespace);
+  if (!textDiffKinds.has(diff.kind)) throw new Error("This file does not have a text view.");
+  const side: FileSide = entry.fileStatus === "deleted" ? "old" : "new";
+  const staged = baseArgs[0] === "--cached";
+  const ref = side === "old" ? (staged ? baseArgs[1] ?? "" : baseArgs[0] ?? "")
+    : staged ? "" : baseArgs[1];
+  const repoPath = side === "old" ? entry.renamedFrom ?? entry.path : entry.path;
+  if (ref !== undefined) {
+    const object = (await git(location.repoDir, "rev-parse", ["--verify", "--end-of-options", `${ref}:${repoPath}`])).toString("utf8").trim();
+    const size = Number((await git(location.repoDir, "cat-file", ["-s", object])).toString("utf8"));
+    if (size > largestContents) throw new Error("The file is too large to display.");
+    const bytes = await git(location.repoDir, "cat-file", ["blob", object]);
+    return { side, text: checkedFileText(bytes), diff };
+  }
+  const filePath = resolve(location.repoDir, repoPath);
+  if (!(await lstat(filePath)).isFile()) throw new Error("This worktree path is not a regular file.");
+  const physical = await canonicalScope(filePath);
+  const path = relativeInside(location.repoDir, physical);
+  if (path === undefined) throw new Error("This file is outside the selected worktree.");
+  const contents = await readContents({ directory: location.repoDir, path });
+  if (contents.status !== "read") throw new Error(`The worktree file cannot be displayed (${contents.status}).`);
+  return { side, text: contents.text, diff };
+}
+
+async function storedReviewedText(input: FileLinesInput) {
+  const { source } = input.section;
+  if (source.kind !== "patch" && source.kind !== "pull-request") throw new Error("Expected a stored review source.");
+  const whitelist = input.section.files;
+  if ((source.kind === "pull-request" || input.commitHash === undefined) && whitelist?.length && !whitelist.includes(input.path)) {
+    throw new Error("This file is outside the selected review section.");
+  }
+  if (source.kind === "patch") {
+    const file = suppliedFiles(source, input.hideWhitespace).find(({ path }) => path === input.path);
+    if (file === undefined || !textDiffKinds.has(file.diff.kind)) throw new Error("This patch has no text file at this path.");
+    const text = source.fileContents?.find(({ path }) => normalizeRelPath(path) === input.path)?.text ?? completePatchText(file.diff, file.fileStatus);
+    if (text === undefined) throw new Error("The supplied patch omits the rest of this file. Include fileContents with the patch to display it.");
+    return { side: file.fileStatus === "deleted" ? "old" as const : "new" as const, text, diff: file.diff };
+  }
+  const file = (await pullReviewContent(source, input.commitHash)).find(({ path }) => path === input.path);
+  if (file === undefined) throw new Error("This file is no longer in the selected pull request diff.");
+  const diff = pullFileDiff(file, input.hideWhitespace);
+  if (diff !== undefined && !textDiffKinds.has(diff.kind)) throw new Error("This file does not have a text view.");
+  const fromPatch = diff === undefined ? undefined : completePatchText(diff, file.fileStatus);
+  const text = fromPatch ? fromPatch : checkedFileText(await readPullFileBytes(source, file, input.commitHash));
+  return { side: file.fileStatus === "deleted" ? "old" as const : "new" as const, text, diff };
+}
+
+export async function readAiReviewFileLines(input: FileLinesInput): Promise<RpcOutput<typeof aiReviewFileLinesRpc>> {
+  try {
+    const isStored = input.section.source.kind === "pull-request" ||
+      (input.section.source.kind === "patch" && input.commitHash === undefined);
+    const { side, text, diff } = await (isStored ? storedReviewedText(input) : localReviewedText(input));
+    if (input.version !== undefined && diff?.version !== input.version) {
+      throw new Error("The file changed. Refresh the diff and try again.");
+    }
+    if (Buffer.byteLength(text) > largestContents) throw new Error("The file is too large to display.");
+    const endsInNewline = text.endsWith("\n");
+    const lines = text.length === 0 ? [] : text.split("\n");
+    if (endsInNewline) lines.pop();
+    for (const hunk of diff?.hunks ?? []) {
+      let index = (side === "new" ? hunk.newStart : hunk.oldStart) - 1;
+      for (const line of hunk.lines) {
+        if (line.kind === (side === "new" ? "removed" : "added")) continue;
+        const actual = lines[index];
+        const ignoreSpaces = line.kind === "context" && input.hideWhitespace === true;
+        const sameText = actual !== undefined && (ignoreSpaces
+          ? stripAllSpaces(actual) === stripAllSpaces(line.text)
+          : actual.replace(/\r$/u, "") === line.text.replace(/\r$/u, ""));
+        if (!sameText) {
+          throw new Error("The file contents do not match the displayed diff. Refresh the diff and try again.");
+        }
+        index += 1;
+      }
+    }
+    const offset = input.startLine - 1;
+    const highlighted = await highlightFileLines(lines, input.path, offset, input.limit);
+    return {
+      status: "read",
+      side,
+      totalLines: lines.length,
+      lines: highlighted.map((line, index) => ({
+        ...line,
+        number: input.startLine + index,
+        newline: endsInNewline || input.startLine + index < lines.length,
+      })),
+    };
+  } catch (error) {
+    return { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 export async function readAiReviewSectionDiff({
   workspaceDirectory,
   section,
@@ -1012,7 +1195,7 @@ export async function readAiReviewSectionDiff({
   }
 
   if (!isSingleCommit && section.source.kind === "patch") {
-    const parsed = parseRawUnifiedPatch(section.source.patch, hideWhitespace).filter(
+    const parsed = suppliedFiles(section.source, hideWhitespace).filter(
       (item) => filterSet === undefined || filterSet.has(item.path),
     );
     const files: SectionFileDiff[] = await highlightedTogether((highlight) =>

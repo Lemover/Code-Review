@@ -6,15 +6,18 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import type { AiReviewDocument } from "../../shared/ai-review";
 import { FontSizesContext } from "../fonts";
+import { PrCommentList, type PrDiscussion } from "./pr-comments";
 
 export function PrMessageBanner({
   review,
+  discussions,
   onRequestTranslation,
   theme,
   scrollBody = false,
 }: {
   review: AiReviewDocument;
-  onRequestTranslation: (snapshotId: string) => Promise<void>;
+  discussions: ReadonlyMap<string, PrDiscussion>;
+  onRequestTranslation: (snapshotId: string, commentKeys: readonly string[]) => Promise<void>;
   theme: PluginTheme;
   scrollBody?: boolean;
 }): ReactElement | null {
@@ -59,6 +62,7 @@ export function PrMessageBanner({
   if (sources.length === 0) return null;
 
   const firstSnapshotId = sources[0]?.[0];
+  const commentCount = sources.reduce((count, [id]) => count + (discussions.get(id)?.comments.length ?? 0), 0);
   const preview =
     sources.length === 1 && firstSnapshotId !== undefined
       ? review.prMessageTranslations?.[firstSnapshotId]?.title
@@ -67,6 +71,9 @@ export function PrMessageBanner({
     <View style={styles.body}>
       {sources.map(([snapshotId, url]) => {
         const translation = review.prMessageTranslations?.[snapshotId];
+        const discussion = discussions.get(snapshotId);
+        const comments = discussion?.comments ?? [];
+        const missing = comments.filter(({ translationKey }) => review.prCommentTranslations?.[translationKey] === undefined);
         const prLabel = url.replace("https://github.com/", "").replace("/pull/", "#");
         return (
           <View key={snapshotId} style={styles.message}>
@@ -78,21 +85,26 @@ export function PrMessageBanner({
                   <Markdown>{translation.description}</Markdown>
                 ) : null}
               </>
-            ) : (
+            ) : null}
+            {translation === undefined || missing.length > 0 ? (
               <Pressable
                 accessibilityRole="button"
                 disabled={requesting !== null}
                 style={[styles.action, requesting !== null && styles.disabled]}
                 onPress={() => {
                   setRequesting(snapshotId);
-                  void onRequestTranslation(snapshotId).finally(() => setRequesting(null));
+                  void onRequestTranslation(snapshotId, missing.map(({ translationKey }) => translationKey)).finally(() => setRequesting(null));
                 }}
               >
                 <Text style={styles.label}>
-                  {requesting === snapshotId ? "Requesting translation…" : "Request translation"}
+                  {requesting === snapshotId ? "Requesting translation…" :
+                    translation === undefined ? "Request translation" : `Translate ${missing.length} GitHub comments`}
                 </Text>
               </Pressable>
-            )}
+            ) : null}
+            {discussion?.error !== undefined ? <Text style={styles.context}>{discussion.error}</Text> : null}
+            <PrCommentList comments={comments.filter(({ path }) => path === undefined)}
+              translations={review.prCommentTranslations} theme={theme} />
           </View>
         );
       })}
@@ -113,6 +125,7 @@ export function PrMessageBanner({
           color={theme.colors.accent}
         />
         <Text style={styles.label}>PR Message (Chinese)</Text>
+        {commentCount > 0 ? <Text style={styles.context}>{commentCount} GitHub comments</Text> : null}
         {!expanded && preview !== undefined ? (
           <Text style={styles.preview} numberOfLines={1}>
             {preview}

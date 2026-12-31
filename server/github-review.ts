@@ -7,7 +7,11 @@ import { promisify } from "node:util";
 
 import { z } from "zod";
 
-import { fileStatusSchema, sectionCommitSchema, type DiffSource } from "../shared/ai-review";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import { fileStatusSchema, prCommentSchema, sectionCommitSchema, type aiReviewPrCommentsRpc, type DiffSource } from "../shared/ai-review";
+import { largestContents } from "../shared/contents";
+import { fetchPrComments } from "./github-pr-comments";
+import { versionOf } from "./version";
 
 export type PullRequestSource = Extract<DiffSource, { kind: "pull-request" }>;
 const sha = z.string().regex(/^[a-f0-9]{40,64}$/u);
@@ -19,6 +23,7 @@ const fileSchema = z.object({
   added: z.number().int().nonnegative(),
   removed: z.number().int().nonnegative(),
   patch: z.string().optional(),
+  blobSha: sha.optional(),
 });
 export type PullReviewFile = z.infer<typeof fileSchema>;
 
@@ -31,10 +36,13 @@ const snapshotSchema = z.object({
   headRef: z.string(),
   baseSha: sha,
   headSha: sha,
+  headRepository: z.string().optional(),
   totalCommits: z.number().int().nonnegative(),
   commits: z.array(sectionCommitSchema),
   files: z.array(fileSchema),
   fullPatch: z.string().optional(),
+  comments: z.array(prCommentSchema).optional(),
+  commentsError: z.string().optional(),
 });
 export type PullReviewSnapshot = z.infer<typeof snapshotSchema>;
 
@@ -133,7 +141,13 @@ export async function githubRequest(
   }
 }
 
-const apiRefSchema = z.object({ ref: z.string(), sha, label: z.string().optional() });
+const repositoryName = z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u);
+const apiRefSchema = z.object({
+  ref: z.string(),
+  sha,
+  label: z.string().optional(),
+  repo: z.object({ full_name: repositoryName }).nullable().optional(),
+});
 const apiPullSchema = z.object({
   title: z.string(),
   body: z.string().nullable(),
@@ -149,6 +163,7 @@ const apiFileSchema = z.object({
   additions: z.number().int().nonnegative(),
   deletions: z.number().int().nonnegative(),
   patch: z.string().optional(),
+  sha: sha.optional(),
 });
 const apiCommitSchema = z.object({
   sha,
@@ -174,6 +189,7 @@ function fileOf(file: z.infer<typeof apiFileSchema>): PullReviewFile {
     added: file.additions,
     removed: file.deletions,
     ...(file.patch !== undefined ? { patch: file.patch } : {}),
+    ...(file.sha !== undefined ? { blobSha: file.sha } : {}),
   };
 }
 
@@ -217,6 +233,7 @@ export function hasCompletePatch(file: PullReviewFile): boolean {
 export async function fetchPullReview(
   url: string,
   request: GitHubRequest = githubRequest,
+  previous?: PullReviewSnapshot,
 ): Promise<PullReviewSnapshot> {
   const address = parsePullRequestUrl(url);
   const metadata = async () => apiPullSchema.parse(JSON.parse(await request(address.endpoint)));
@@ -225,28 +242,37 @@ export async function fetchPullReview(
     throw new Error(
       "GitHub's PR files API is limited to 3,000 files. Review this PR in smaller patches.",
     );
-  const [apiFiles, apiCommits] = await Promise.all([
-    paginated(request, `${address.endpoint}/files`, apiFileSchema, first.changed_files),
-    paginated(
-      request,
-      `${address.endpoint}/commits`,
-      apiCommitSchema,
-      Math.min(first.commits, 250),
-    ),
+  const sameCode = previous?.url === address.url &&
+    previous.baseSha === first.base.sha && previous.headSha === first.head.sha &&
+    previous.files.length === first.changed_files && previous.totalCommits === first.commits;
+  const fetchCode = async () => {
+    if (sameCode) return previous;
+    const [apiFiles, apiCommits] = await Promise.all([
+      paginated(request, `${address.endpoint}/files`, apiFileSchema, first.changed_files),
+      paginated(request, `${address.endpoint}/commits`, apiCommitSchema, Math.min(first.commits, 250)),
+    ]);
+    const files = apiFiles.map(fileOf);
+    if (files.length !== first.changed_files || new Set(files.map(({ path }) => path)).size !== files.length) {
+      throw new Error("GitHub returned an incomplete or changing PR file list. Retry the request.");
+    }
+    if (apiCommits.length !== Math.min(first.commits, 250)) {
+      throw new Error("GitHub returned an incomplete PR commit list. Retry the request.");
+    }
+    const fullPatch = files.some((file) => file.patch === undefined || !hasCompletePatch(file))
+      ? await request(address.endpoint, "application/vnd.github.diff").catch(() => undefined)
+      : undefined;
+    return { files, commits: apiCommits.map(commitOf), fullPatch };
+  };
+  const [{ files, commits, fullPatch }, discussion] = await Promise.all([
+    fetchCode(),
+    fetchPrComments(request, address.endpoint, address.url).then((comments) => ({ comments })).catch(() => ({
+      // Keep the last successful discussion. On a different diff it is safe only at file level.
+      comments: previous?.comments?.map((comment) => !sameCode && comment.endLine !== undefined
+        ? { ...comment, outdated: true }
+        : comment),
+      commentsError: "GitHub PR comments could not be refreshed. Try again or check GitHub access.",
+    })),
   ]);
-  const files = apiFiles.map(fileOf);
-  if (
-    files.length !== first.changed_files ||
-    new Set(files.map((file) => file.path)).size !== files.length
-  ) {
-    throw new Error("GitHub returned an incomplete or changing PR file list. Retry the request.");
-  }
-
-  // Some file patches are omitted or limited by the REST API. Request the full unified diff when
-  // necessary (and for mode-only/binary changes) to recover the available exact GitHub content.
-  const fullPatch = files.some((file) => file.patch === undefined || !hasCompletePatch(file))
-    ? await request(address.endpoint, "application/vnd.github.diff").catch(() => undefined)
-    : undefined;
   const last = await metadata();
   if (
     first.head.sha !== last.head.sha ||
@@ -258,22 +284,20 @@ export async function fetchPullReview(
       "The PR changed while its diff was being retrieved. Retry against the new revision.",
     );
   }
-  if (apiCommits.length !== Math.min(first.commits, 250)) {
-    throw new Error("GitHub returned an incomplete PR commit list. Retry the request.");
-  }
-
   const value = {
     url: address.url,
-    title: first.title,
-    description: first.body ?? "",
-    baseRef: first.base.label ?? first.base.ref,
-    headRef: first.head.label ?? first.head.ref,
+    title: last.title,
+    description: last.body ?? "",
+    baseRef: last.base.label ?? last.base.ref,
+    headRef: last.head.label ?? last.head.ref,
     baseSha: first.base.sha,
     headSha: first.head.sha,
+    ...(last.head.repo != null ? { headRepository: last.head.repo.full_name } : {}),
     totalCommits: first.commits,
-    commits: apiCommits.map(commitOf),
+    commits,
     files,
     ...(fullPatch !== undefined ? { fullPatch } : {}),
+    ...discussion,
   };
   return { ...value, id: createHash("sha256").update(JSON.stringify(value)).digest("hex") };
 }
@@ -290,13 +314,45 @@ async function writeSnapshot(path: string, value: unknown): Promise<void> {
 export async function storePullReview(snapshot: PullReviewSnapshot): Promise<PullRequestSource> {
   const id = snapshotIdSchema.parse(snapshot.id);
   await writeSnapshot(join(storeDirectory, `${id}.json`), snapshot);
-  return { kind: "pull-request", snapshotId: id, url: snapshot.url };
+  return pullReviewSource(snapshot);
+}
+
+export function pullReviewSource(snapshot: PullReviewSnapshot): PullRequestSource {
+  return {
+    kind: "pull-request",
+    snapshotId: snapshot.id,
+    url: snapshot.url,
+    codeRevision: versionOf(JSON.stringify([
+      snapshot.url, snapshot.baseSha, snapshot.headSha, snapshot.baseRef, snapshot.headRef,
+      snapshot.files, snapshot.fullPatch,
+    ])),
+  };
 }
 
 export async function loadPullReview(id: string): Promise<PullReviewSnapshot> {
   return snapshotSchema.parse(
     JSON.parse(await readFile(join(storeDirectory, `${snapshotIdSchema.parse(id)}.json`), "utf8")),
   );
+}
+
+const refreshing = new Map<string, Promise<PullReviewSnapshot>>();
+
+export async function refreshPullReview(source: PullRequestSource): Promise<PullRequestSource> {
+  const previous = await loadPullReview(source.snapshotId);
+  const key = parsePullRequestUrl(source.url).url;
+  if (previous.url !== key) throw new Error("The PR URL does not match its saved snapshot.");
+  let pending = refreshing.get(key);
+  if (pending === undefined) {
+    pending = fetchPullReview(key, githubRequest, previous).finally(() => refreshing.delete(key));
+    refreshing.set(key, pending);
+  }
+  const next = await pending;
+  return next.id === previous.id ? pullReviewSource(next) : storePullReview(next);
+}
+
+export async function readPrComments({ snapshotId }: RpcInput<typeof aiReviewPrCommentsRpc>): Promise<RpcOutput<typeof aiReviewPrCommentsRpc>> {
+  const snapshot = await loadPullReview(snapshotId);
+  return { comments: snapshot.comments ?? [], error: snapshot.commentsError };
 }
 
 const commitFilesSchema = z.object({
@@ -342,7 +398,7 @@ export async function loadPullReviewFiles(
   if (commitHash === undefined) return snapshot;
   if (!snapshot.commits.some((commit) => commit.hash === commitHash))
     throw new Error("This commit is not in the saved pull request.");
-  const key = `${snapshot.id}-${sha.parse(commitHash)}`;
+  const key = `${versionOf(snapshot.url)}-${sha.parse(commitHash)}`;
   const path = join(storeDirectory, `${key}.json`);
   const cached = await readFile(path, "utf8")
     .then((data) => commitFilesSchema.parse(JSON.parse(data)))
@@ -357,5 +413,53 @@ export async function loadPullReviewFiles(
     })
     .finally(() => loadingCommits.delete(key));
   loadingCommits.set(key, pending);
+  return pending;
+}
+
+const blob = z.object({ encoding: z.literal("base64"), size: z.int().nonnegative(), content: z.string() });
+let lastFile: { key: string; pending: Promise<Buffer> } | undefined;
+
+export async function readPullFileBytes(
+  source: PullRequestSource,
+  file: PullReviewFile,
+  commitHash?: string,
+  request: GitHubRequest = githubRequest,
+): Promise<Buffer> {
+  const snapshot = await loadPullReview(source.snapshotId);
+  const { endpoint } = parsePullRequestUrl(snapshot.url);
+  const repository = endpoint.replace(/\/pulls\/\d+$/u, "");
+  const path = file.path.split("/").map(encodeURIComponent).join("/");
+  const key = JSON.stringify([snapshot.url, commitHash ?? snapshot.headSha, file.path, file.blobSha]);
+  if (lastFile?.key === key) return lastFile.pending;
+  const readBlob = async (repo: string) => {
+    const result = blob.parse(JSON.parse(await request(`${repo}/git/blobs/${file.blobSha}`)));
+    if (result.size > largestContents) throw new Error("The file is too large to display.");
+    const bytes = Buffer.from(result.content, "base64");
+    if (bytes.length !== result.size) throw new Error("GitHub returned incomplete file contents.");
+    return bytes;
+  };
+  const pending = (async () => {
+    if (file.blobSha !== undefined) {
+      const fetched = await readBlob(repository).catch(() => undefined);
+      if (fetched !== undefined) return fetched;
+    }
+    if (file.fileStatus === "deleted") {
+      throw new Error("GitHub did not provide the previous file contents for this snapshot.");
+    }
+    const ref = commitHash ?? snapshot.headSha;
+    const readContents = (repo: string) => request(`${repo}/contents/${path}?ref=${ref}`, "application/vnd.github.raw+json");
+    const text = await readContents(repository).catch((error: unknown) => {
+      const head = repositoryName.safeParse(snapshot.headRepository);
+      if (!head.success || `repos/${head.data}` === repository) throw error;
+      return readContents(`repos/${head.data}`);
+    });
+    const bytes = Buffer.from(text, "utf8");
+    if (bytes.length > largestContents) throw new Error("The file is too large to display.");
+    return bytes;
+  })().catch((error: unknown) => {
+    if (lastFile?.key === key) lastFile = undefined;
+    throw error;
+  });
+  lastFile = { key, pending };
   return pending;
 }

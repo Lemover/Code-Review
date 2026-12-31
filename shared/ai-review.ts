@@ -16,11 +16,16 @@ export const diffSourceSchema = z.discriminatedUnion("kind", [
     from: z.string().min(1),
     to: z.string().min(1).optional(),
   }),
-  z.object({ kind: z.literal("patch"), patch: z.string() }),
+  z.object({
+    kind: z.literal("patch"),
+    patch: z.string(),
+    fileContents: z.array(z.object({ path: z.string().min(1), text: z.string() })).optional(),
+  }),
   z.object({
     kind: z.literal("pull-request"),
     snapshotId: pullRequestSnapshotIdSchema,
     url: z.string().url(),
+    codeRevision: pullRequestSnapshotIdSchema.optional(),
   }),
 ]);
 
@@ -43,6 +48,7 @@ export const reviewSectionSchema = z.object({
   prUrl: z.string().min(1).optional(),
   files: z.array(z.string().min(1)).optional(),
   summary: z.string().optional(),
+  revision: z.string().optional(),
 });
 
 export type ReviewSection = z.infer<typeof reviewSectionSchema>;
@@ -82,6 +88,7 @@ export const reviewAnnotationSchema = z.object({
   createdAt: z.int(),
   updatedAt: z.int(),
   replies: z.array(threadReplySchema),
+  outdated: z.boolean().optional(),
 });
 
 export type ReviewAnnotation = z.infer<typeof reviewAnnotationSchema>;
@@ -99,6 +106,7 @@ export const lineCommentSchema = z.object({
   status: z.enum(["draft", "sent"]),
   resolved: z.boolean().optional(),
   replies: z.array(threadReplySchema).optional(),
+  outdated: z.boolean().optional(),
 });
 
 export type LineComment = z.infer<typeof lineCommentSchema>;
@@ -113,6 +121,33 @@ export const prMessageTranslationsSchema = z.record(
 
 export type PrMessageTranslations = z.infer<typeof prMessageTranslationsSchema>;
 
+export const prCommentTranslationsSchema = z.record(
+  pullRequestSnapshotIdSchema,
+  z.string().trim().min(1),
+);
+
+export type PrCommentTranslations = z.infer<typeof prCommentTranslationsSchema>;
+
+export const prCommentSchema = z.object({
+  id: z.string(),
+  translationKey: pullRequestSnapshotIdSchema,
+  author: z.string().nullable(),
+  url: z.string().url(),
+  body: z.string(),
+  createdAt: z.string(),
+  replyTo: z.string().optional(),
+  path: z.string().optional(),
+  side: z.enum(["old", "new"]).optional(),
+  startLine: positiveLine.optional(),
+  endLine: positiveLine.optional(),
+  outdated: z.boolean().optional(),
+});
+
+export type PrComment = z.infer<typeof prCommentSchema>;
+
+const reviewFileChange = z.object({ sectionId: z.string(), path: z.string(), removed: z.boolean() });
+export type ReviewFileChange = z.infer<typeof reviewFileChange>;
+
 export const aiReviewDocumentSchema = z.object({
   id: z.string().min(1),
   workspaceId: z.string().min(1),
@@ -121,6 +156,8 @@ export const aiReviewDocumentSchema = z.object({
   title: z.string().min(1),
   summary: z.string(),
   prMessageTranslations: prMessageTranslationsSchema.optional(),
+  prCommentTranslations: prCommentTranslationsSchema.optional(),
+  pendingChanges: z.array(reviewFileChange).optional(),
   sections: z.array(reviewSectionSchema),
   annotations: z.array(reviewAnnotationSchema),
   lineComments: z.array(lineCommentSchema),
@@ -173,6 +210,23 @@ export const aiReviewListRpc = defineRpc({
   output: z.object({ reviews: z.array(aiReviewDocumentSchema) }),
 });
 
+export const aiReviewRefreshRpc = defineRpc({
+  name: "ai-review.refresh",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    workspaceDirectory: z.string().min(1),
+    reviewId: z.string().min(1),
+    scope: z.enum(["local", "remote", "all"]),
+  }),
+  output: z.object({ errors: z.array(z.string()) }),
+});
+
+export const aiReviewPrCommentsRpc = defineRpc({
+  name: "ai-review.pr-comments",
+  input: z.object({ snapshotId: pullRequestSnapshotIdSchema }),
+  output: z.object({ comments: z.array(prCommentSchema), error: z.string().optional() }),
+});
+
 export const aiReviewWatchRpc = defineSubscription({
   name: "ai-review.watch",
   input: z.object({ workspaceId: z.string().min(1) }),
@@ -197,6 +251,21 @@ export const aiReviewSectionDiffRpc = defineRpc({
     files: z.array(sectionFileDiffSchema),
     error: z.string().optional(),
   }),
+});
+
+export const aiReviewFileLinesRpc = defineRpc({
+  name: "ai-review.file-lines",
+  input: aiReviewSectionDiffRpc.input.omit({ expandPaths: true }).extend({
+    path: z.string().min(1),
+    version: z.string().optional(),
+    startLine: positiveLine,
+    limit: z.int().min(1).max(250),
+  }),
+  output: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("read"), side: z.enum(["new", "old"]), totalLines: z.int().nonnegative(),
+      lines: diff.shape.contents.element.extend({ number: positiveLine, newline: z.boolean() }).array() }),
+    z.object({ status: z.literal("unavailable"), reason: z.string() }),
+  ]),
 });
 
 export const sectionCommitSchema = z.object({

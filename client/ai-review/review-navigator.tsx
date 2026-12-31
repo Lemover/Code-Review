@@ -8,6 +8,7 @@ import { Pressable, StyleSheet, Text, View, processColor } from "react-native";
 import {
   aiReviewSectionFilesRpc,
   type AiReviewDocument,
+  type PrComment,
   type ReviewFile,
   type ReviewSection,
   type SectionGitTarget,
@@ -48,6 +49,8 @@ interface NavigationFile extends ReviewFile {
   resolvedCount: number;
   unread: boolean;
   pending: boolean;
+  needsReview: boolean;
+  githubComments: number;
 }
 
 interface Props {
@@ -62,6 +65,8 @@ interface Props {
   onOverview: () => void;
   hideWhitespace: boolean;
   refreshToken: number;
+  onLocalChange: () => void;
+  prComments: ReadonlyMap<string, readonly PrComment[]>;
   unreadAnnotations: ReadonlySet<string>;
   unreadComments: ReadonlySet<string>;
   unreadDiffs: ReadonlyMap<string, ReadonlySet<string>>;
@@ -87,6 +92,8 @@ export function ReviewNavigator({
   onOverview,
   hideWhitespace,
   refreshToken,
+  onLocalChange,
+  prComments,
   unreadAnnotations,
   unreadComments,
   unreadDiffs,
@@ -155,7 +162,22 @@ export function ReviewNavigator({
       sections.push(section.id);
       watchTargets.set(data.watchDirectory, sections);
     }
-    for (const file of data?.files ?? []) {
+    const inCommit = selection?.scope === commitScope(section, gitOverrides[section.id]);
+    const pendingChanges = inCommit ? [] : (review.pendingChanges ?? []).filter(({ sectionId }) => sectionId === section.id);
+    const remote = prComments.get(section.id) ?? [];
+    const sectionFiles = new Map((data?.files ?? []).map((file): [string, ReviewFile] => [file.path, file]));
+    const historical = inCommit ? [] : [
+      ...pendingChanges.map(({ path }) => path),
+      ...review.annotations.filter((ann) => ann.sectionId === section.id && ann.outdated === true).map(({ path }) => path),
+      ...review.lineComments.filter((comment) => comment.sectionId === section.id && comment.outdated === true).map(({ path }) => path),
+      ...remote.flatMap(({ path }) => path === undefined ? [] : [path]),
+    ];
+    const missing = new Set(pendingChanges.filter(({ removed }) => removed).map(({ path }) => path));
+    for (const path of historical) {
+      if (!sectionFiles.has(path)) sectionFiles.set(path, { path, fileStatus: missing.has(path) ? "deleted" : "modified" });
+    }
+    const directory = data?.directory ?? workspaceDirectory;
+    for (const file of sectionFiles.values()) {
       const anns = review.annotations.filter(
         (ann) => ann.sectionId === section.id && ann.path === file.path,
       );
@@ -166,9 +188,9 @@ export function ReviewNavigator({
         ...file,
         sectionId: section.id,
         originalPath: file.path,
-        path: navigationPath(workspaceDirectory, data!.directory, file.treePath ?? file.path),
+        path: navigationPath(workspaceDirectory, directory, file.treePath ?? file.path),
         scope: commitScope(section, gitOverrides[section.id]),
-        scopeDepth: data!.directory.split(/[\\/]/u).length,
+        scopeDepth: directory.split(/[\\/]/u).length,
         whitelisted: section.files?.includes(file.path) === true,
         count: anns.length + comments.length,
         resolvedCount:
@@ -182,6 +204,8 @@ export function ReviewNavigator({
           anns.some(isAnnotationAwaitingReply) ||
           comments.some(isLineCommentAwaitingReply) ||
           drafts.some((draft) => draft.sectionId === section.id && draft.path === file.path),
+        needsReview: pendingChanges.some(({ path }) => path === file.path),
+        githubComments: remote.filter(({ path }) => path === file.path).length,
       });
     }
   }
@@ -193,8 +217,8 @@ export function ReviewNavigator({
   for (const file of files) {
     const key = `${file.scope}\0${file.path}`;
     const previous = byPath.get(key) ?? [];
-    const withFeedback = previous.filter((item) => item.count > 0);
-    if (file.count > 0) byPath.set(key, [...withFeedback, file]);
+    const withFeedback = previous.filter((item) => item.count > 0 || item.githubComments > 0 || item.needsReview);
+    if (file.count > 0 || file.githubComments > 0 || file.needsReview) byPath.set(key, [...withFeedback, file]);
     else if (withFeedback.length === 0) {
       const current = previous[0];
       if (
@@ -222,7 +246,7 @@ export function ReviewNavigator({
     });
   };
   useEffect(refresh, [refreshToken, workspaceDirectory, queryClient]);
-  useWindowFocus(refresh);
+  useWindowFocus(onLocalChange);
 
   const tree = buildGitHubFileTree(uniqueFiles);
   const commits = commitsQuery.data?.commits ?? [];
@@ -315,6 +339,10 @@ export function ReviewNavigator({
   function signals(file: NavigationFile): ReactElement {
     return (
       <>
+        {file.needsReview ? <View accessibilityLabel="Needs another review"
+          style={[styles.dot, { backgroundColor: theme.colors.accent }]} /> : null}
+        {file.githubComments > 0 ? <Text accessibilityLabel={`${file.githubComments} GitHub comments`}
+          style={styles.totalCount}>GH {file.githubComments}</Text> : null}
         {file.unread ? (
           <View
             accessibilityLabel="Updated"
@@ -501,11 +529,15 @@ export function ReviewNavigator({
         <SectionAutoRefresh
           key={directory}
           directory={directory}
+          checkInitial
           onChanged={() => {
+            onLocalChange();
             for (const id of sectionIds) {
-              void queryClient.invalidateQueries({
-                queryKey: ["ai-code-review", "section-files", workspaceDirectory, id],
-              });
+              if (gitOverrides[id] !== undefined) {
+                void queryClient.invalidateQueries({
+                  queryKey: ["ai-code-review", "section-files", workspaceDirectory, id],
+                });
+              }
               void queryClient.invalidateQueries({
                 queryKey: ["ai-code-review", "section-commits", workspaceDirectory, id],
               });

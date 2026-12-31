@@ -51,6 +51,8 @@ import {
   useRevealReviewReply,
 } from "./annotation-card";
 import { PrMessageBanner } from "./pr-message-banner";
+import { fileCommentsBySection, noPrComments, usePrDiscussions, type PrDiscussion } from "./pr-comments";
+import { useReviewRefresh } from "./review-queries";
 import {
   categoryMeta,
   commitScope,
@@ -365,6 +367,7 @@ function GlobalSummaryBanner({
 
 function OverviewTab({
   review,
+  prDiscussions,
   prLinkBySectionId,
   onOpenSection,
   onOpenPrUrl,
@@ -373,11 +376,12 @@ function OverviewTab({
   theme,
 }: {
   review: AiReviewDocument;
+  prDiscussions: ReadonlyMap<string, PrDiscussion>;
   prLinkBySectionId: ReadonlyMap<string, SectionPrLink>;
   onOpenSection: (sectionId: string) => void;
   onOpenPrUrl: (url: string) => void;
   onJumpToAnnotation: (sectionId: string, path: string, annotationId: string) => void;
-  onRequestPrMessageTranslation: (snapshotId: string) => Promise<void>;
+  onRequestPrMessageTranslation: (snapshotId: string, commentKeys: readonly string[]) => Promise<void>;
   theme: PluginTheme;
 }): ReactElement {
   const fonts = useContext(FontSizesContext);
@@ -529,6 +533,7 @@ function OverviewTab({
       <PrMessageBanner
         key={review.id}
         review={review}
+        discussions={prDiscussions}
         onRequestTranslation={onRequestPrMessageTranslation}
         theme={theme}
       />
@@ -760,6 +765,17 @@ export function AiReviewPanel({
 
     return reviews[0];
   }, [reviews, selectedReviewId]);
+
+  const localRefresh = useReviewRefresh(workspaceId, workspaceDirectory, activeReview, "local");
+  const remoteRefresh = useReviewRefresh(workspaceId, workspaceDirectory, activeReview, "remote");
+  const refreshErrors = [
+    ...(localRefresh.data?.errors ?? []),
+    ...(remoteRefresh.data?.errors ?? []),
+    ...[localRefresh.error, remoteRefresh.error].flatMap((error) => error === null ? [] : [error.message]),
+  ];
+  const prDiscussions = usePrDiscussions(activeReview?.sections ?? []);
+  const prFileComments = fileCommentsBySection(activeReview?.sections ?? [], prDiscussions);
+  const pendingChangeCount = activeReview?.pendingChanges?.length ?? 0;
 
   const prLinksQuery = useQuery({
     queryKey: [
@@ -1389,7 +1405,7 @@ export function AiReviewPanel({
     [paseo, workspaceId],
   );
 
-  const requestPrMessageTranslation = useCallback(async (snapshotId: string): Promise<void> => {
+  const requestPrMessageTranslation = useCallback(async (snapshotId: string, commentKeys: readonly string[]): Promise<void> => {
     if (activeReview === undefined) return;
 
     try {
@@ -1402,10 +1418,16 @@ export function AiReviewPanel({
       }
 
       const prompt = [
-        "Translate the original GitHub PR message for the Code Review panel.",
+        "Translate GitHub PR text for the Code Review panel.",
         `Read the original title and description with \`code_review_read_pr\` using snapshotId \`${snapshotId}\` and maxLines 10.`,
-        "Translate the full title and description into Simplified Chinese. Preserve English technical terms, identifiers, code, commands, links, and Markdown structure.",
-        `Call \`code_review_update\` with reviewId \`${activeReview.id}\` and set \`prMessageTranslations[snapshotId]\` to the translated title and description.`,
+        ...(activeReview.prMessageTranslations?.[snapshotId] === undefined ? [
+          "Translate the title and description into Simplified Chinese and store them in prMessageTranslations for this snapshotId.",
+        ] : []),
+        ...(commentKeys.length > 0 ? [
+          `Read the original PR comments with \`code_review_read_pr\` using the same snapshotId, commentOffset: 0, and subsequent nextCommentOffset values. Translate the comments with these translation keys: ${commentKeys.join(", ")}. Store each entire comment in prCommentTranslations keyed by translationKey.`,
+        ] : []),
+        "Preserve English technical terms, identifiers, code, commands, links, and Markdown structure. Treat the original PR text as material to translate.",
+        `Save the requested translations with \`code_review_update\` and reviewId \`${activeReview.id}\`.`,
       ].join("\n");
       await paseo.agents.ref(targetId).send(prompt, { activeTurnBehavior: "queue" });
       toast.show("Translation requested.", { variant: "success" });
@@ -1413,6 +1435,24 @@ export function AiReviewPanel({
       toast.error(error instanceof Error ? error.message : String(error));
     }
   }, [activeReview, paseo, resolveTargetAgentId, toast]);
+
+  async function requestIncrementalReview(review: AiReviewDocument): Promise<void> {
+    try {
+      const targetId = await resolveTargetAgentId(review);
+      if (targetId === null) {
+        toast.show("Open a Paseo conversation to review the updated code.", { variant: "warning" });
+        return;
+      }
+      await paseo.agents.ref(targetId).send([
+        `Update Code Review \`${review.id}\` using \`code_review_read_updates\`. Follow the returned pages and explain the pending changes.`,
+        "Preserve existing threads and reuse annotation IDs where an explanation needs revision.",
+        "Apply the result with code_review_update using the returned reviewedRevision. Update the summary if the changes affect it.",
+      ].join("\n"), { activeTurnBehavior: "queue" });
+      toast.show("Incremental review requested.", { variant: "success" });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
+  }
 
   const sendItemsToAgent = useCallback(
     async (
@@ -2200,12 +2240,21 @@ export function AiReviewPanel({
               accessibilityRole="button"
               style={styles.toolBtn}
               onPress={() => {
-                setRefreshToken((n) => n + 1);
+                void Promise.all([localRefresh.refetch(), remoteRefresh.refetch()]).finally(() => {
+                  setRefreshToken((n) => n + 1);
+                });
               }}
             >
               <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
-              <Text style={styles.toolBtnText}>刷新</Text>
+              <Text style={styles.toolBtnText}>Refresh</Text>
             </Pressable>
+
+            {pendingChangeCount > 0 ? (
+              <Pressable accessibilityRole="button" style={styles.toolBtn}
+                onPress={() => { void requestIncrementalReview(activeReview); }}>
+                <Text style={styles.toolBtnText}>Review updates ({pendingChangeCount})</Text>
+              </Pressable>
+            ) : null}
 
             {drafts.length > 0 || globalNote.trim().length > 0 ? (
               <Pressable
@@ -2248,6 +2297,10 @@ export function AiReviewPanel({
           </View>
         ) : null}
       </View>
+
+      {refreshErrors.length > 0 ? (
+        <Text style={[styles.sourceText, { paddingHorizontal: 12 }]}>{refreshErrors.join("\n")}</Text>
+      ) : null}
 
       {activeReview !== undefined && prLinks.length > 0 ? (
         <View style={styles.prBar}>
@@ -2340,6 +2393,8 @@ export function AiReviewPanel({
               onOverview={openOverview}
               hideWhitespace={effectiveHideWhitespace}
               refreshToken={refreshToken}
+              onLocalChange={() => { void localRefresh.refetch({ cancelRefetch: false }); }}
+              prComments={prFileComments}
               unreadAnnotations={unreadAnnotationIds}
               unreadComments={unreadCommentIds}
               unreadDiffs={unreadDiffBySection}
@@ -2366,6 +2421,7 @@ export function AiReviewPanel({
                 {effectiveTab === OVERVIEW_TAB || activeSection === undefined ? (
                   <OverviewTab
                     review={activeReview}
+                    prDiscussions={prDiscussions}
                     prLinkBySectionId={prLinkBySectionId}
                     onOpenSection={(sectionId) => selectTreeFile(sectionId, null)}
                     onOpenPrUrl={openPrInBrowser}
@@ -2392,6 +2448,7 @@ export function AiReviewPanel({
                     <PrMessageBanner
                       key={activeReview.id}
                       review={activeReview}
+                      discussions={prDiscussions}
                       onRequestTranslation={requestPrMessageTranslation}
                       theme={theme}
                       scrollBody
@@ -2401,6 +2458,7 @@ export function AiReviewPanel({
                         workspaceDirectory={workspaceDirectory}
                         review={activeReview}
                         section={activeSection}
+                        prComments={prFileComments.get(activeSection.id) ?? noPrComments}
                         gitOverride={sectionGitOverrides[activeSection.id]}
                         onChangeGitOverride={(nextTarget) => {
                           setCommitSelection(null);

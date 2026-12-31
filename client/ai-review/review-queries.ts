@@ -3,17 +3,42 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 
 import {
+  aiReviewRefreshRpc,
   aiReviewSectionCommitsRpc,
+  type AiReviewDocument,
   type ReviewSection,
   type SectionGitTarget,
 } from "../../shared/ai-review";
 import { sectionSourceCacheKey } from "./review-helpers";
+
+export function useReviewRefresh(
+  workspaceId: string,
+  workspaceDirectory: string,
+  review: AiReviewDocument | undefined,
+  scope: "local" | "remote",
+) {
+  const refresh = useRpc(aiReviewRefreshRpc);
+  const hasSources = review?.sections.some(({ source }) => scope === "remote"
+    ? source.kind === "pull-request"
+    : source.kind !== "pull-request" && source.kind !== "patch") === true;
+  return useQuery({
+    queryKey: ["ai-code-review", "refresh", workspaceId, review?.id, scope],
+    queryFn: () => review !== undefined && hasSources
+      ? refresh({ workspaceId, workspaceDirectory, reviewId: review.id, scope })
+      : Promise.resolve({ errors: [] }),
+    enabled: hasSources,
+    refetchInterval: scope === "remote" ? 120_000 : false,
+    refetchOnWindowFocus: "always",
+    retry: false,
+  });
+}
 
 export function reviewSectionKey(section: ReviewSection, override?: SectionGitTarget) {
   return [
     section.id,
     section.directory,
     sectionSourceCacheKey(section.source),
+    section.revision ?? null,
     section.files ?? [],
     section.git ?? {},
     override ?? {},

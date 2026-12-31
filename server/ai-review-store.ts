@@ -12,7 +12,10 @@ import type {
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 
-import { captureWorkingBase } from "./ai-review-diff";
+import { captureWorkingBase, readReviewSourceFiles } from "./ai-review-diff";
+import { loadPullReview, refreshPullReview } from "./github-review";
+import { changedFiles, moveReviewThreads, sectionRevision, sectionRevisionSchema, type SectionRevision } from "./review-revisions";
+import { versionOf } from "./version";
 
 import {
   aiReviewDocumentSchema,
@@ -20,6 +23,7 @@ import {
   type AiReviewReplyAction,
   type AnnotationCategory,
   type LineComment,
+  type PrCommentTranslations,
   type PrMessageTranslations,
   type ReviewAnnotation,
   type ReviewSection,
@@ -28,6 +32,7 @@ import {
   type aiReviewListRpc,
   type aiReviewMarkSentRpc,
   type aiReviewReplyRpc,
+  type aiReviewRefreshRpc,
   type aiReviewWatchRpc,
 } from "../shared/ai-review";
 
@@ -35,7 +40,9 @@ const maxReviewsPerWorkspace = 20;
 
 const storedReviewSchema = aiReviewDocumentSchema.extend({
   generalReplies: aiReviewDocumentSchema.shape.generalReplies.default([]),
+  sourceRevisions: z.array(sectionRevisionSchema).optional(),
 });
+type StoredReview = z.infer<typeof storedReviewSchema>;
 
 const workspaceFileSchema = z.object({
   reviews: z.array(storedReviewSchema),
@@ -64,6 +71,7 @@ export interface PublishReviewInput {
   title: string;
   summary: string;
   prMessageTranslations?: PrMessageTranslations | undefined;
+  prCommentTranslations?: PrCommentTranslations | undefined;
   sections: ReviewSection[];
   annotations: AnnotationInput[];
   replace?: boolean | undefined;
@@ -78,6 +86,8 @@ export interface UpdateReviewInput {
   title?: string | undefined;
   summary?: string | undefined;
   prMessageTranslations?: PrMessageTranslations | undefined;
+  prCommentTranslations?: PrCommentTranslations | undefined;
+  reviewedRevision?: string | undefined;
   upsertSections?: ReviewSection[] | undefined;
   upsertAnnotations?: AnnotationInput[] | undefined;
   removeAnnotationIds?: string[] | undefined;
@@ -192,7 +202,7 @@ async function withWorkspaceLock<T>(workspaceId: string, fn: () => Promise<T>): 
   }
 }
 
-async function readWorkspaceReviews(workspaceId: string): Promise<AiReviewDocument[]> {
+async function readWorkspaceReviews(workspaceId: string): Promise<StoredReview[]> {
   try {
     const raw = await readFile(filePathFor(workspaceId), "utf8");
     const parsed = workspaceFileSchema.safeParse(JSON.parse(raw));
@@ -203,9 +213,13 @@ async function readWorkspaceReviews(workspaceId: string): Promise<AiReviewDocume
   }
 }
 
+function publicReview({ sourceRevisions: _revisions, ...review }: StoredReview): AiReviewDocument {
+  return review;
+}
+
 async function writeWorkspaceReviews(
   workspaceId: string,
-  reviews: AiReviewDocument[],
+  reviews: StoredReview[],
 ): Promise<void> {
   await mkdir(storeDir, { recursive: true });
   const target = filePathFor(workspaceId);
@@ -216,7 +230,7 @@ async function writeWorkspaceReviews(
   await rename(temp, target);
 
   eventVersion += 1;
-  const payload: WatchEvent = { version: eventVersion, reviews: trimmed };
+  const payload: WatchEvent = { version: eventVersion, reviews: trimmed.map(publicReview) };
   const listeners = listenersByWorkspace.get(workspaceId);
 
   if (listeners !== undefined) {
@@ -281,20 +295,190 @@ function findTargetReviewIndex(
   return -1;
 }
 
-function translationsForSections(
+async function translationsForSections(
   sections: readonly ReviewSection[],
-  previous: PrMessageTranslations | undefined,
+  previous: AiReviewDocument | undefined,
   incoming: PrMessageTranslations | undefined,
-): PrMessageTranslations | undefined {
+  incomingComments: PrCommentTranslations | undefined,
+): Promise<Pick<AiReviewDocument, "prMessageTranslations" | "prCommentTranslations">> {
   const translations: PrMessageTranslations = {};
-  for (const { source } of sections) {
-    if (source.kind !== "pull-request") continue;
-
-    const { snapshotId } = source;
-    const translation = incoming?.[snapshotId] ?? previous?.[snapshotId];
+  const commentTranslations: PrCommentTranslations = {};
+  const messages = { ...previous?.prMessageTranslations, ...incoming };
+  const comments = { ...previous?.prCommentTranslations, ...incomingComments };
+  const pullSources = sections.flatMap(({ source }) => source.kind === "pull-request" ? [source] : []);
+  const ids = new Set(pullSources.map((source) => source.snapshotId));
+  for (const snapshotId of ids) {
+    const translation = messages[snapshotId];
     if (translation !== undefined) translations[snapshotId] = translation;
+    const snapshot = await loadPullReview(snapshotId).catch(() => undefined);
+    if (snapshot === undefined) continue;
+    for (const comment of snapshot.comments ?? []) {
+      const translated = comments[comment.translationKey];
+      if (translated !== undefined) commentTranslations[comment.translationKey] = translated;
+    }
+    if (translation !== undefined) continue;
+    // A translation request can finish after the PR is refreshed.
+    for (const [earlierId, earlierTranslation] of Object.entries(messages)) {
+      if (earlierId === snapshotId) continue;
+      const earlier = await loadPullReview(earlierId).catch(() => undefined);
+      if (earlier?.url === snapshot.url && earlier.title === snapshot.title && earlier.description === snapshot.description) {
+        translations[snapshotId] = earlierTranslation;
+        break;
+      }
+    }
   }
-  return Object.keys(translations).length > 0 ? translations : undefined;
+  return {
+    prMessageTranslations: Object.keys(translations).length > 0 ? translations : undefined,
+    prCommentTranslations: Object.keys(commentTranslations).length > 0 ? commentTranslations : undefined,
+  };
+}
+
+function revisionFor(review: StoredReview, sectionId: string): SectionRevision | undefined {
+  return review.sourceRevisions?.find((entry) => entry.sectionId === sectionId);
+}
+
+async function captureSource(
+  directory: string | undefined,
+  section: ReviewSection,
+  previous?: SectionRevision,
+): Promise<SectionRevision | undefined> {
+  if (directory === undefined && section.source.kind !== "pull-request" && section.source.kind !== "patch") return;
+  return sectionRevision(section.id, await readReviewSourceFiles(directory ?? ".", section), previous);
+}
+
+type SectionUpdate = {
+  section: ReviewSection;
+  before: SectionRevision | undefined;
+  after: SectionRevision | undefined;
+};
+
+function applySourceUpdates(review: StoredReview, updates: readonly SectionUpdate[]): StoredReview {
+  const sections = new Map(review.sections.map((section) => [section.id, section]));
+  const revisions = new Map(review.sourceRevisions?.map((entry) => [entry.sectionId, entry]));
+  const keyOf = ({ sectionId, path }: { sectionId: string; path: string }) => JSON.stringify([sectionId, path]);
+  const pending = new Map(review.pendingChanges?.map((file) => [keyOf(file), file]));
+  let { annotations, lineComments } = review;
+  for (const { section, before, after } of updates) {
+    sections.set(section.id, after === undefined ? section : { ...section, revision: after.version });
+    if (after === undefined) continue;
+    revisions.set(section.id, after);
+    if (before === undefined || before.version === after.version) continue;
+    const move = moveReviewThreads(before, after);
+    annotations = annotations.map(move);
+    lineComments = lineComments.map(move);
+    for (const file of changedFiles(before, after)) pending.set(keyOf(file), file);
+  }
+  return {
+    ...review,
+    sections: [...sections.values()],
+    sourceRevisions: [...revisions.values()],
+    pendingChanges: [...pending.values()],
+    annotations,
+    lineComments,
+  };
+}
+
+async function priorSource(
+  directory: string | undefined,
+  review: StoredReview,
+  section: ReviewSection | undefined,
+): Promise<SectionRevision | undefined> {
+  if (section === undefined) return;
+  const saved = revisionFor(review, section.id);
+  if (saved !== undefined || (section.source.kind !== "pull-request" && section.source.kind !== "patch")) return saved;
+  return captureSource(directory, section).catch(() => undefined);
+}
+
+export function pendingReviewRevision(review: AiReviewDocument): string {
+  return versionOf(JSON.stringify([
+    review.pendingChanges ?? [],
+    review.sections.map(({ id, revision }) => [id, revision]),
+  ]));
+}
+
+export async function findAiReview(workspaceId: string, reviewId: string): Promise<StoredReview> {
+  const review = (await readWorkspaceReviews(workspaceId)).find((item) => item.id === reviewId);
+  if (review === undefined) throw new Error("This Code Review no longer exists in the workspace.");
+  return review;
+}
+
+type RefreshInput = RpcInput<typeof aiReviewRefreshRpc>;
+type RefreshOutput = RpcOutput<typeof aiReviewRefreshRpc>;
+const refreshingReviews = new Map<string, Promise<RefreshOutput>>();
+
+export function refreshAiReview(input: RefreshInput): Promise<RefreshOutput> {
+  if (input.scope === "all") {
+    return Promise.all([
+      refreshAiReview({ ...input, scope: "local" }),
+      refreshAiReview({ ...input, scope: "remote" }),
+    ]).then((results) => ({ errors: results.flatMap(({ errors }) => errors) }));
+  }
+  const key = JSON.stringify([input.workspaceId, input.reviewId, input.scope]);
+  const active = refreshingReviews.get(key);
+  if (active !== undefined) return active;
+  const pending = refreshSources(input).finally(() => refreshingReviews.delete(key));
+  refreshingReviews.set(key, pending);
+  return pending;
+}
+
+async function refreshSources({ workspaceId, workspaceDirectory, reviewId, scope }: RefreshInput): Promise<RefreshOutput> {
+  const review = (await readWorkspaceReviews(workspaceId)).find((item) => item.id === reviewId);
+  if (review === undefined) return { errors: [] };
+  const candidates = review.sections.filter(({ source }) => source.kind === "pull-request"
+    ? scope === "remote"
+    : source.kind !== "patch" && scope === "local");
+  const errors: string[] = [];
+  const updates = (await Promise.all(candidates.map(async (original) => {
+    try {
+      const source = original.source.kind === "pull-request" ? await refreshPullReview(original.source) : original.source;
+      const saved = revisionFor(review, original.id);
+      if (source.kind === "pull-request" && original.source.kind === "pull-request" &&
+        source.snapshotId === original.source.snapshotId && saved !== undefined) return;
+      const section = { ...original, source };
+      const before = await priorSource(workspaceDirectory, review, original);
+      const after = source.kind === "pull-request" && original.source.kind === "pull-request" &&
+        source.codeRevision === original.source.codeRevision && before !== undefined
+        ? before
+        : await captureSource(workspaceDirectory, section, before);
+      return after?.version === saved?.version && JSON.stringify(source) === JSON.stringify(original.source)
+        ? undefined
+        : { section, before, after };
+    } catch (error) {
+      errors.push(`${original.label}: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  }))).filter((update) => update !== undefined);
+  if (updates.length === 0) return { errors };
+
+  await withWorkspaceLock(workspaceId, async () => {
+    const reviews = await readWorkspaceReviews(workspaceId);
+    const current = reviews.find((item) => item.id === reviewId);
+    if (current === undefined) return;
+    const applicable = updates.filter(({ section }) =>
+      revisionFor(current, section.id)?.version === revisionFor(review, section.id)?.version &&
+      JSON.stringify(current.sections.find(({ id }) => id === section.id)) ===
+        JSON.stringify(review.sections.find(({ id }) => id === section.id)),
+    );
+    if (applicable.length === 0) return;
+    const updated = applySourceUpdates(current, applicable);
+    const translations = await translationsForSections(updated.sections, current, undefined, undefined);
+    const next = { ...updated, ...translations, updatedAt: Date.now() };
+    await writeWorkspaceReviews(workspaceId, reviews.map((item) => item.id === reviewId ? next : item));
+  });
+  return { errors };
+}
+
+async function prepareSourceUpdates(
+  directory: string | undefined,
+  sections: readonly ReviewSection[],
+  review?: StoredReview,
+): Promise<SectionUpdate[]> {
+  return Promise.all(sections.map(async (section) => {
+    const original = review?.sections.find(({ id }) => id === section.id);
+    const before = review === undefined ? undefined : await priorSource(directory, review, original);
+    const after = await captureSource(directory, section, before).catch(() => undefined);
+    return { section, before, after };
+  }));
 }
 
 export async function publishAiReview(input: PublishReviewInput): Promise<AiReviewDocument> {
@@ -302,29 +486,20 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
     const now = Date.now();
     const reviews = await readWorkspaceReviews(input.workspaceId);
     const existingIndex = findTargetReviewIndex(reviews, input.reviewId, input.sourceAgentId);
-    const existing = existingIndex === -1 ? undefined : reviews[existingIndex];
+    const previous = existingIndex === -1 ? undefined : reviews[existingIndex];
     const replace = input.replace ?? true;
-
-    const existingAnnotationsById = new Map(
-      (existing?.annotations ?? []).map((ann) => [ann.id, ann] as const),
-    );
-
     const normalizedSections = await Promise.all(input.sections.map((section) =>
-      prepareSection(section, existing?.sections.find((item) => item.id === section.id), input.workspaceDirectory),
+      prepareSection(section, previous?.sections.find((item) => item.id === section.id), input.workspaceDirectory),
     ));
-    let sections: ReviewSection[];
-
-    if (replace || existing === undefined) {
-      sections = normalizedSections;
-    } else {
-      const merged = new Map(existing.sections.map((sec) => [sec.id, sec] as const));
-
-      for (const sec of normalizedSections) {
-        merged.set(sec.id, sec);
-      }
-
-      sections = [...merged.values()];
-    }
+    const sourceUpdates = await prepareSourceUpdates(input.workspaceDirectory, normalizedSections, previous);
+    const existing = previous === undefined ? undefined : applySourceUpdates(previous, sourceUpdates);
+    const sections = replace || existing === undefined
+      ? sourceUpdates.map(({ section, after }) => ({ ...section, revision: after?.version }))
+      : existing.sections;
+    const sourceRevisions = replace || existing === undefined
+      ? sourceUpdates.flatMap(({ after }) => after === undefined ? [] : [after])
+      : existing.sourceRevisions;
+    const existingAnnotationsById = new Map((existing?.annotations ?? []).map((ann) => [ann.id, ann]));
 
     const builtIncoming = input.annotations.map((ann) =>
       buildAnnotation(
@@ -348,19 +523,17 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
       annotations = [...merged.values()];
     }
 
-    const doc: AiReviewDocument = {
+    const doc: StoredReview = {
       id: input.reviewId?.trim() || existing?.id || `rev_${randomUUID().slice(0, 8)}`,
       workspaceId: input.workspaceId,
       sourceAgentId: input.sourceAgentId ?? existing?.sourceAgentId ?? null,
       sourceAgentTitle: input.sourceAgentTitle ?? existing?.sourceAgentTitle ?? null,
       title: input.title.trim(),
       summary: input.summary,
-      prMessageTranslations: translationsForSections(
-        sections,
-        existing?.prMessageTranslations,
-        input.prMessageTranslations,
-      ),
+      ...await translationsForSections(sections, previous, input.prMessageTranslations, input.prCommentTranslations),
       sections,
+      sourceRevisions,
+      pendingChanges: replace ? undefined : existing?.pendingChanges,
       annotations,
       lineComments: existing?.lineComments ?? [],
       generalReplies: existing?.generalReplies ?? [],
@@ -373,11 +546,23 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
 
     await writeWorkspaceReviews(input.workspaceId, updated);
 
-    return doc;
+    return publicReview(doc);
   });
 }
 
 export async function updateAiReview(input: UpdateReviewInput): Promise<AiReviewDocument> {
+  if (input.reviewedRevision !== undefined) {
+    if (input.reviewId === undefined || input.workspaceDirectory === undefined || input.upsertSections?.length) {
+      throw new Error("Apply the reviewed revision to an existing review without changing its sources.");
+    }
+    const { errors } = await refreshAiReview({
+      workspaceId: input.workspaceId,
+      workspaceDirectory: input.workspaceDirectory,
+      reviewId: input.reviewId,
+      scope: "all",
+    });
+    if (errors.length > 0) throw new Error(errors.join("\n"));
+  }
   return withWorkspaceLock(input.workspaceId, async () => {
     const now = Date.now();
     const reviews = await readWorkspaceReviews(input.workspaceId);
@@ -385,22 +570,33 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
     const existingIndex =
       matchedIndex === -1 && input.reviewId === undefined && reviews.length > 0 ? 0 : matchedIndex;
 
-    const existing = existingIndex === -1 ? undefined : reviews[existingIndex];
+    const previous = existingIndex === -1 ? undefined : reviews[existingIndex];
 
-    if (existing === undefined) {
+    if (previous === undefined) {
       if (input.reviewId !== undefined) {
         throw new Error(`Review ${input.reviewId} not found in this workspace.`);
       }
       throw new Error("No active review found for this workspace. Call code_review_publish first.");
     }
 
-    const sectionMap = new Map(existing.sections.map((sec) => [sec.id, sec] as const));
-
-    for (const sec of input.upsertSections ?? []) {
-      const normalized = await prepareSection(sec, sectionMap.get(sec.id), input.workspaceDirectory);
-
-      sectionMap.set(normalized.id, normalized);
+    if (input.reviewedRevision !== undefined && pendingReviewRevision(previous) !== input.reviewedRevision) {
+      throw new Error("The code changed after this revision was read. Call code_review_read_updates again.");
     }
+    const sourceUpdates = new Map<string, ReviewSection>();
+    for (const section of input.upsertSections ?? []) {
+      const normalized = await prepareSection(section, previous.sections.find(({ id }) => id === section.id), input.workspaceDirectory);
+      sourceUpdates.set(normalized.id, normalized);
+    }
+    if (input.reviewedRevision === undefined && input.upsertAnnotations !== undefined) {
+      const annotated = new Set(input.upsertAnnotations.map(({ sectionId }) => sectionId));
+      for (const section of previous.sections) {
+        if (annotated.has(section.id) && !sourceUpdates.has(section.id) &&
+          section.source.kind !== "patch" && section.source.kind !== "pull-request") {
+          sourceUpdates.set(section.id, section);
+        }
+      }
+    }
+    const existing = applySourceUpdates(previous, await prepareSourceUpdates(input.workspaceDirectory, [...sourceUpdates.values()], previous));
 
     const annotationMap = new Map(existing.annotations.map((ann) => [ann.id, ann] as const));
 
@@ -510,19 +706,14 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
           ]
         : existing.generalReplies;
 
-    const sections = [...sectionMap.values()];
-    const doc: AiReviewDocument = {
+    const doc: StoredReview = {
       ...existing,
       sourceAgentId: input.sourceAgentId ?? existing.sourceAgentId,
       sourceAgentTitle: input.sourceAgentTitle ?? existing.sourceAgentTitle,
       title: input.title?.trim() || existing.title,
       summary: input.summary ?? existing.summary,
-      prMessageTranslations: translationsForSections(
-        sections,
-        existing.prMessageTranslations,
-        input.prMessageTranslations,
-      ),
-      sections,
+      ...await translationsForSections(existing.sections, previous, input.prMessageTranslations, input.prCommentTranslations),
+      pendingChanges: input.reviewedRevision !== undefined ? [] : existing.pendingChanges,
       annotations: [...annotationMap.values()],
       lineComments: [...lineCommentMap.values()],
       generalReplies: nextGeneralReplies,
@@ -533,7 +724,7 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
 
     await writeWorkspaceReviews(input.workspaceId, [doc, ...rest]);
 
-    return doc;
+    return publicReview(doc);
   });
 }
 
@@ -565,7 +756,7 @@ export async function listAiReviews({
 }: RpcInput<typeof aiReviewListRpc>): Promise<RpcOutput<typeof aiReviewListRpc>> {
   const reviews = await readWorkspaceReviews(workspaceId);
 
-  return { reviews };
+  return { reviews: reviews.map(publicReview) };
 }
 
 export async function watchAiReviews(
@@ -607,16 +798,16 @@ export async function watchAiReviews(
 
   const initial = await readWorkspaceReviews(workspaceId);
 
-  send({ version: eventVersion, reviews: initial });
+  send({ version: eventVersion, reviews: initial.map(publicReview) });
 
   return cleanup;
 }
 
 function applyReplyAction(
-  review: AiReviewDocument,
+  review: StoredReview,
   action: AiReviewReplyAction,
   now: number,
-): { review: AiReviewDocument; createdId?: string } {
+): { review: StoredReview; createdId?: string } {
   switch (action.kind) {
     case "set-annotation-draft": {
       const trimmed = action.body.trim();
@@ -931,7 +1122,7 @@ export async function handleAiReviewReply({
 
     await writeWorkspaceReviews(workspaceId, updated);
 
-    return result;
+    return { ...result, review: publicReview(result.review) };
   });
 }
 
@@ -969,7 +1160,7 @@ export async function handleAiReviewMarkSent({
           ]
         : existing.generalReplies;
 
-    const updatedReview: AiReviewDocument = {
+    const updatedReview: StoredReview = {
       ...existing,
       updatedAt: now,
       annotations: existing.annotations.map((ann) => {
@@ -1014,7 +1205,7 @@ export async function handleAiReviewMarkSent({
       reviews.map((item) => (item.id === reviewId ? updatedReview : item)),
     );
 
-    return { review: updatedReview };
+    return { review: publicReview(updatedReview) };
   });
 }
 

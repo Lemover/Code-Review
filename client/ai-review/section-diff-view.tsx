@@ -3,7 +3,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, Loading, Markdown, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import type { ReactElement } from "react";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Platform,
   Pressable,
@@ -20,6 +20,8 @@ import {
   type AiReviewDocument,
   type FileStatus,
   type LineComment,
+  type PrComment,
+  type PrCommentTranslations,
   type ReviewAnnotation,
   type ReviewSection,
   type SectionFileDiff,
@@ -39,7 +41,7 @@ import {
 import type { FoundRange } from "../find";
 import { FontSizesContext } from "../fonts";
 import { createUniqueKeyId } from "../keyboard";
-import { lineKey, numberLines } from "../lines";
+import { contextGaps, lineKey, numberLines } from "../lines";
 import type { NumberedLine } from "../lines";
 import { rowKey, rowsOf, sides } from "../side-by-side";
 import { Subscribed } from "../subscribed";
@@ -58,10 +60,13 @@ import {
   ScrollContainerIdContext,
   ScrollContainerNodeContext,
 } from "./annotation-card";
+import { FileContextButton, FileContextGap, FullFileView, type FileLinesSource } from "./file-context";
+import { noPrComments, PrCommentList } from "./pr-comments";
 import {
   compareGitHubDiffPath,
   diffstatBlocksOf,
   formatBranchRangeLabel,
+  hunkSpansOf,
   inferFileStatus,
   isAnnotationAwaitingReply,
   isLineCommentAwaitingReply,
@@ -102,6 +107,7 @@ export interface SectionDiffViewProps {
   workspaceDirectory: string;
   review: AiReviewDocument;
   section: ReviewSection;
+  prComments: readonly PrComment[];
   gitOverride?: SectionGitTarget | undefined;
   onChangeGitOverride: (next: SectionGitTarget | null) => void;
   hideWhitespace: boolean;
@@ -770,9 +776,11 @@ function HunkBlock({
 export function SectionAutoRefresh({
   directory,
   onChanged,
+  checkInitial = false,
 }: {
   directory: string;
   onChanged: () => void;
+  checkInitial?: boolean;
 }): ReactElement {
   const lastVersion = useRef<string | null>(null);
   const onChangedRef = useRef(onChanged);
@@ -790,7 +798,7 @@ export function SectionAutoRefresh({
       onEvent={(event) => {
         const snapshot = `${event.version}\0${event.commits}`;
 
-        if (lastVersion.current === null) {
+        if (lastVersion.current === null && !checkInitial) {
           lastVersion.current = snapshot;
 
           return;
@@ -807,8 +815,12 @@ export function SectionAutoRefresh({
 
 function FileCard({
   file,
+  readSource,
   annotations,
   lineComments,
+  prComments,
+  prCommentTranslations,
+  needsReview,
   onlyMatchedAnnotations = false,
   sideBySide,
   showBeside,
@@ -851,8 +863,12 @@ function FileCard({
   theme,
 }: {
   file: SectionFileDiff;
+  readSource: Omit<FileLinesSource, "path" | "version">;
   annotations: readonly ReviewAnnotation[];
   lineComments: readonly LineComment[];
+  prComments: readonly PrComment[];
+  prCommentTranslations: PrCommentTranslations | undefined;
+  needsReview: boolean;
   onlyMatchedAnnotations?: boolean | undefined;
   sideBySide: boolean;
   showBeside: boolean;
@@ -907,6 +923,7 @@ function FileCard({
   const [fileNode, setFileNode] = useState<unknown>(null);
   const [bottomNode, setBottomNode] = useState<unknown>(null);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const [fullFile, setFullFile] = useState(false);
   const fileStatus = useMemo(() => inferFileStatus(file), [file]);
 
   useFileViewed(
@@ -914,18 +931,38 @@ function FileCard({
     bottomNode,
     scrollContainerNode,
     scrollContainerId,
-    !collapsed && hasAnyUnread,
+    !collapsed && !fullFile && hasAnyUnread,
     onFileViewed,
     700,
   );
 
   const isError = "error" in file;
   const serverCollapsedKind = !isError ? file.collapsed : undefined;
+  const { source } = readSource.section;
+  const isStoredPatch = source.kind === "patch" && readSource.commitHash === undefined;
+  const hasSuppliedText = isStoredPatch && source.fileContents?.some(
+    ({ path }) => path.replaceAll("\\", "/").replace(/^\.\//u, "") === file.path,
+  );
+  const linesSource: FileLinesSource = { ...readSource, path: file.path, version: isError ? undefined : file.version };
+  const linesKey = JSON.stringify([
+    readSource.workspaceDirectory, readSource.section.id, readSource.commitHash, readSource.gitOverride,
+    source.kind === "pull-request" ? source.codeRevision ?? source.snapshotId : readSource.section.revision,
+    linesSource.version, readSource.hideWhitespace,
+  ]);
+  const canReadFullFile = isError ? source.kind === "pull-request" : file.version !== "empty" &&
+    (file.kind === "text" || file.kind === "whitespace" || file.kind === "unchanged" || file.kind === "renamed" || file.kind === "mode");
+  const hasTotalLines = (source.kind !== "pull-request" && !isStoredPatch) || fileStatus === "added";
+  const gaps = !isError && canReadFullFile && fileStatus !== "deleted" &&
+    (!isStoredPatch || hasSuppliedText) && file.collapsed === undefined
+    ? contextGaps(file.hunks, hasTotalLines ? file.newLines : undefined, readSource.hideWhitespace === false)
+    : [];
 
   useEffect(() => {
     if (expandForTarget || forceExpanded) {
       setCollapsed(false);
     }
+
+    if (expandForTarget) setFullFile(false);
 
     if (expandForTarget && serverCollapsedKind !== undefined) {
       onExpandLargeFile(file.path);
@@ -938,6 +975,25 @@ function FileCard({
         : matchAnnotationsToHunks(annotations, lineComments, file.hunks),
     [isError, file, annotations, lineComments],
   );
+  const prCommentsByHunk = useMemo(() => {
+    const groups = new Map<number, PrComment[]>();
+    // GitHub PR comment anchors use the aggregate PR diff's line numbers.
+    const hunks = "error" in file || readSource.commitHash !== undefined ? [] : file.hunks;
+    const spans = hunkSpansOf(hunks);
+    for (const comment of prComments) {
+      const { startLine, endLine, side } = comment;
+      const span = comment.outdated !== true && startLine !== undefined && endLine !== undefined && side !== undefined
+        ? spans.find(({ index, oldStart, oldEnd, newStart, newEnd }) =>
+          startLine >= (side === "old" ? oldStart : newStart) && endLine <= (side === "old" ? oldEnd : newEnd) &&
+          hunks[index]?.lines.some(({ kind }) => kind !== (side === "old" ? "added" : "removed")))
+        : undefined;
+      const index = span?.index ?? -1;
+      const group = groups.get(index) ?? [];
+      group.push(comment);
+      groups.set(index, group);
+    }
+    return groups;
+  }, [file, prComments, readSource.commitHash]);
 
   const matchedAnnotations = useMemo(() => {
     const list: ReviewAnnotation[] = [];
@@ -974,6 +1030,14 @@ function FileCard({
   const effectiveShowBeside = onlyMatchedAnnotations
     ? showBeside && (matchedAnnotations.length > 0 || matchedComments.length > 0)
     : showBeside;
+
+  function renderGap(index: number) {
+    const gap = gaps[index];
+    return gap === undefined ? null : (
+      <FileContextGap key={`${linesKey}:${index}`} gap={gap} source={linesSource} split={sideBySide}
+        railWidth={effectiveShowBeside ? rightRailWidth : 0} theme={theme} />
+    );
+  }
 
   const styles = useMemo(
     () =>
@@ -1152,6 +1216,7 @@ function FileCard({
             : file.path}
         </Text>
         <View style={styles.spacer} />
+        {needsReview ? <Text style={styles.diffUpdatedText}>Needs review</Text> : null}
         {hasDiffUpdate ? (
           <Pressable
             accessibilityRole="button"
@@ -1185,6 +1250,21 @@ function FileCard({
 
       {collapsed ? null : (
         <>
+          {canReadFullFile && !fullFile ? (
+            <View style={{ alignItems: "flex-start", paddingHorizontal: 12, borderTopWidth: 1, borderColor: theme.colors.border }}>
+              <FileContextButton label="View full file" icon="FileText" onPress={() => setFullFile(true)} theme={theme} />
+            </View>
+          ) : null}
+          {prCommentsByHunk.has(-1) ? (
+            <View style={styles.fileNotesWrap}>
+              <PrCommentList
+                comments={prCommentsByHunk.get(-1) ?? noPrComments}
+                translations={prCommentTranslations}
+                inCommitPreview={readSource.commitHash !== undefined}
+                theme={theme}
+              />
+            </View>
+          ) : null}
           {!onlyMatchedAnnotations && layout.fileLevel.length > 0 ? (
             <View
               style={styles.fileNotesWrap}
@@ -1227,7 +1307,9 @@ function FileCard({
             </View>
           ) : null}
 
-          {isError ? (
+          {canReadFullFile && fullFile ? (
+            <FullFileView key={linesKey} source={linesSource} onClose={() => setFullFile(false)} theme={theme} />
+          ) : isError ? (
             <Text style={styles.errorText}>读取 Diff 失败: {file.error}</Text>
           ) : file.collapsed !== undefined ? (
             <View style={styles.collapsedNoticeRow}>
@@ -1263,9 +1345,9 @@ function FileCard({
               const bucket = layout.byHunk.get(hunkIndex);
 
               return (
-                <View
-                  key={`${file.path}:hunk:${String(hunk.oldStart)}:${String(hunk.newStart)}:${String(hunkIndex)}`}
-                  onLayout={({ nativeEvent: { layout: box } }) => {
+                <Fragment key={`${file.path}:hunk:${String(hunk.oldStart)}:${String(hunk.newStart)}:${String(hunkIndex)}`}>
+                  {renderGap(hunkIndex)}
+                  <View onLayout={({ nativeEvent: { layout: box } }) => {
                     for (const ann of bucket?.annotations ?? []) {
                       onLayoutAnchor(`ann:${ann.id}`, file.path, box.y);
                     }
@@ -1313,10 +1395,17 @@ function FileCard({
                     onDeleteLineCommentReply={onDeleteLineCommentReply}
                     theme={theme}
                   />
-                </View>
+                  {prCommentsByHunk.has(hunkIndex) ? (
+                    <View style={styles.fileNotesWrap}>
+                      <PrCommentList comments={prCommentsByHunk.get(hunkIndex) ?? noPrComments} translations={prCommentTranslations} theme={theme} />
+                    </View>
+                  ) : null}
+                  </View>
+                </Fragment>
               );
             })
           )}
+          {!isError && !fullFile ? renderGap(file.hunks.length) : null}
 
           {!onlyMatchedAnnotations &&
           (layout.unmatchedAnnotations.length > 0 || layout.unmatchedComments.length > 0) ? (
@@ -1332,7 +1421,7 @@ function FileCard({
                 }
               }}
             >
-              <Text style={styles.unmatchedLabel}>关联到非改动上下文行的解释 / 意见</Text>
+              <Text style={styles.unmatchedLabel}>Earlier revision and context discussions</Text>
               {layout.unmatchedAnnotations.map((ann) => (
                 <AnnotationCard
                   key={ann.id}
@@ -1400,6 +1489,7 @@ export function SectionDiffView({
   workspaceDirectory,
   review,
   section,
+  prComments,
   gitOverride,
   onChangeGitOverride,
   hideWhitespace,
@@ -1534,6 +1624,12 @@ export function SectionDiffView({
   );
   const selectedCommitIndex =
     selectedCommit !== undefined ? commits.findIndex((c) => c.hash === selectedCommit.hash) : -1;
+  useEffect(() => {
+    if (section.source.kind === "pull-request" && selectedCommitHash !== null &&
+      commitsQuery.data !== undefined && commitsQuery.data.error === undefined && selectedCommit === undefined) {
+      setSelectedCommitHash(null);
+    }
+  }, [section.source.kind, selectedCommitHash, commitsQuery.data, selectedCommit, setSelectedCommitHash]);
 
   const diffQuery = useQuery({
     queryKey: [
@@ -1543,6 +1639,7 @@ export function SectionDiffView({
       section.id,
       section.directory,
       sourceKey,
+      section.revision ?? null,
       filesWhitelistKey,
       section.git?.worktree ?? "",
       section.git?.branch ?? "",
@@ -1628,6 +1725,7 @@ export function SectionDiffView({
     (section.source.kind !== "patch" || gitOverride !== undefined || section.git !== undefined) &&
     watchDirectory !== undefined &&
     diffQuery.data?.error === undefined;
+  const inGitPreview = gitOverride !== undefined || selectedCommitHash !== null;
 
   const refetchSilently = useCallback(() => {
     void diffQuery.refetch();
@@ -1635,7 +1733,7 @@ export function SectionDiffView({
   }, [diffQuery, commitsQuery]);
 
   useWindowFocus(() => {
-    if (canAutoWatch) {
+    if (canAutoWatch && inGitPreview) {
       refetchSilently();
     }
   });
@@ -1780,6 +1878,20 @@ export function SectionDiffView({
     return map;
   }, [sectionComments]);
 
+  const prCommentsByFile = useMemo(() => {
+    const map = new Map<string, PrComment[]>();
+    for (const comment of prComments) {
+      if (comment.path === undefined) continue;
+      const comments = map.get(comment.path) ?? [];
+      comments.push(comment);
+      map.set(comment.path, comments);
+    }
+    return map;
+  }, [prComments]);
+  const pendingFiles = useMemo(() => new Set(
+    review.pendingChanges?.filter(({ sectionId }) => sectionId === section.id).map(({ path }) => path),
+  ), [review.pendingChanges, section.id]);
+
   // Combine git-diff files with any annotated files (when filtering by a single commit, show
   // strictly the files touched by that commit).
   const allFiles = useMemo<SectionFileDiff[]>(() => {
@@ -1792,7 +1904,7 @@ export function SectionDiffView({
     const seen = new Set(raw.map((f) => f.path));
     const extra: SectionFileDiff[] = [];
 
-    for (const path of new Set([...annotationsByFile.keys(), ...commentsByFile.keys()])) {
+    for (const path of new Set([...annotationsByFile.keys(), ...commentsByFile.keys(), ...prCommentsByFile.keys(), ...pendingFiles])) {
       if (!seen.has(path)) {
         seen.add(path);
         extra.push({
@@ -1809,7 +1921,7 @@ export function SectionDiffView({
     }
 
     return [...raw, ...extra].toSorted((a, b) => compareGitHubDiffPath(a.path, b.path));
-  }, [diffQuery.data?.files, annotationsByFile, commentsByFile, selectedCommitHash]);
+  }, [diffQuery.data?.files, annotationsByFile, commentsByFile, prCommentsByFile, pendingFiles, selectedCommitHash]);
 
   // Only mark a file's discussion as unread in commit mode when it overlaps the displayed hunks.
   const commitMatched = useMemo(() => {
@@ -2168,7 +2280,7 @@ export function SectionDiffView({
 
   return (
     <View style={styles.root}>
-      {canAutoWatch && watchDirectory !== undefined ? (
+      {canAutoWatch && inGitPreview && watchDirectory !== undefined ? (
         <SectionAutoRefresh directory={watchDirectory} onChanged={refetchSilently} />
       ) : null}
 
@@ -2191,10 +2303,10 @@ export function SectionDiffView({
           {showSourceBadge ? (
             <Text style={styles.sourceText}>{sourceBadgeLabel(section.source)}</Text>
           ) : null}
-          {canAutoWatch && selectedCommitHash === null ? (
+          {(canAutoWatch || section.source.kind === "pull-request") && selectedCommitHash === null ? (
             <View style={styles.liveBadge}>
               <View style={styles.liveDot} />
-              <Text style={styles.liveText}>自动同步 Diff</Text>
+              <Text style={styles.liveText}>Live diff</Text>
             </View>
           ) : null}
 
@@ -2395,18 +2507,25 @@ export function SectionDiffView({
                   displayedFiles.map((file) => {
                     const fileAnns = annotationsByFile.get(file.path) ?? [];
                     const fileCmts = commentsByFile.get(file.path) ?? [];
+                    const githubComments = prCommentsByFile.get(file.path) ?? noPrComments;
+                    const needsReview = selectedCommitHash === null && pendingFiles.has(file.path);
                     const hasDiffUpdate =
                       selectedCommitHash === null && unreadDiffPaths.has(file.path);
                     const hasAnyUnread = fileHasUnreadUpdate(file.path);
                     const isQuietFile =
-                      fileAnns.length === 0 && fileCmts.length === 0 && !hasDiffUpdate;
+                      fileAnns.length === 0 && fileCmts.length === 0 && githubComments.length === 0 && !hasDiffUpdate && !needsReview;
 
                     return (
                       <FileCard
                         key={file.path}
                         file={file}
+                        readSource={{ workspaceDirectory, section, hideWhitespace, gitOverride,
+                          commitHash: selectedCommitHash ?? undefined }}
                         annotations={fileAnns}
                         lineComments={fileCmts}
+                        prComments={githubComments}
+                        prCommentTranslations={review.prCommentTranslations}
+                        needsReview={needsReview}
                         onlyMatchedAnnotations={selectedCommitHash !== null}
                         sideBySide={sideBySide}
                         showBeside={showBeside}

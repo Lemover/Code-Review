@@ -9,6 +9,7 @@ import { z } from "zod";
 import {
   annotationCategorySchema,
   diffSourceSchema,
+  prCommentTranslationsSchema,
   prMessageTranslationsSchema,
   reviewSectionSchema,
 } from "../shared/ai-review";
@@ -18,9 +19,9 @@ import {
   type VerificationDelegationConfig,
   type viewSettings,
 } from "../shared/settings";
-import { clearAiReview, publishAiReview, updateAiReview } from "./ai-review-store";
-import { pullReviewContent } from "./ai-review-diff";
-import { fetchPullReview, loadPullReview, parsePullRequestUrl, storePullReview } from "./github-review";
+import { clearAiReview, findAiReview, pendingReviewRevision, publishAiReview, refreshAiReview, updateAiReview } from "./ai-review-store";
+import { pullReviewContent, readReviewSourceFiles, type ReviewSourceFile } from "./ai-review-diff";
+import { fetchPullReview, loadPullReview, parsePullRequestUrl, pullReviewSource, storePullReview } from "./github-review";
 
 const annotationInputSchema = z.object({
   id: z.string().min(1).optional().describe("Optional stable ID so later updates preserve replies"),
@@ -47,6 +48,9 @@ const prMessageTranslationsInput = prMessageTranslationsSchema.optional().descri
     "complete Markdown description. Keep technical terms, identifiers, code, commands, and links in " +
     "their original form. Use an empty description if the PR has no body.",
 );
+const prCommentTranslationsInput = prCommentTranslationsSchema.optional().describe(
+  "Map each comment's translationKey from code_review_read_pr to its Simplified Chinese Markdown translation. Preserve English technical terms, links, and code.",
+);
 
 const publishTool = defineAgentTool({
   name: "code_review_publish",
@@ -66,6 +70,7 @@ const publishTool = defineAgentTool({
         "Concise, high-level structured Markdown overview of the entire change using short bullet points—typically covering **问题/背景** (what problem or goal is solved), **做法** (overall approach and touched modules), and **效果/验证** (expected effect, impact, or test status). Keep it scannable; put code-level details in `annotations`.",
       ),
     prMessageTranslations: prMessageTranslationsInput,
+    prCommentTranslations: prCommentTranslationsInput,
     sections: z
       .array(reviewSectionSchema)
       .min(1)
@@ -101,6 +106,7 @@ const publishTool = defineAgentTool({
       title: input.title,
       summary: input.summary,
       prMessageTranslations: input.prMessageTranslations,
+      prCommentTranslations: input.prCommentTranslations,
       sections: input.sections,
       annotations: input.annotations,
       replace: input.replace,
@@ -138,6 +144,8 @@ const updateTool = defineAgentTool({
         "Optional updated high-level structured Markdown overview (concise bullets: 问题/背景, 做法, 效果/验证)",
       ),
     prMessageTranslations: prMessageTranslationsInput,
+    prCommentTranslations: prCommentTranslationsInput,
+    reviewedRevision: z.string().optional().describe("Revision returned by code_review_read_updates. Set after reviewing all pending changes for this review. An intervening code update invalidates it."),
     upsertSections: z.array(reviewSectionSchema).optional(),
     upsertAnnotations: z.array(annotationInputSchema).optional(),
     removeAnnotationIds: z.array(z.string().min(1)).optional(),
@@ -186,6 +194,8 @@ const updateTool = defineAgentTool({
       title: input.title,
       summary: input.summary,
       prMessageTranslations: input.prMessageTranslations,
+      prCommentTranslations: input.prCommentTranslations,
+      reviewedRevision: input.reviewedRevision,
       upsertSections: input.upsertSections,
       upsertAnnotations: input.upsertAnnotations,
       removeAnnotationIds: input.removeAnnotationIds,
@@ -230,7 +240,7 @@ const readPrTool = defineAgentTool({
   name: "code_review_read_pr",
   title: "Read GitHub pull request changes",
   description:
-    "Read a GitHub PR by URL, save an immutable snapshot of its files and commit list, and return exact patch lines for AI review. Provide snapshotId and pagination offsets for subsequent pages. Use the returned source in code_review_publish without copying the patch or needing a local repository.",
+    "Read a GitHub PR by URL and save an immutable snapshot. Read exact patch lines with fileOffset and lineOffset, or read original GitHub review and discussion comments with commentOffset. Use the saved source in code_review_publish.",
   input: z
     .object({
       url: z
@@ -246,6 +256,7 @@ const readPrTool = defineAgentTool({
       fileOffset: z.int().nonnegative().default(0),
       lineOffset: z.int().nonnegative().default(0),
       maxLines: z.int().min(10).max(1500).default(350),
+      commentOffset: z.int().nonnegative().optional().describe("Return a page of original comments instead of code. Start at 0 and then use nextCommentOffset with the same snapshotId."),
     })
     .refine((input) => (input.url === undefined) !== (input.snapshotId === undefined), {
       message: "Provide exactly one of url or snapshotId",
@@ -257,8 +268,20 @@ const readPrTool = defineAgentTool({
         : await fetchPullReview(input.url!);
     const source =
       input.snapshotId !== undefined
-        ? { kind: "pull-request" as const, snapshotId: snapshot.id, url: snapshot.url }
+        ? pullReviewSource(snapshot)
         : await storePullReview(snapshot);
+    if (input.commentOffset !== undefined) {
+      const comments = snapshot.comments ?? [];
+      const page = comments.slice(input.commentOffset, input.commentOffset + 10);
+      const next = input.commentOffset + page.length;
+      const result = {
+        source,
+        comments: page,
+        commentsError: snapshot.commentsError,
+        nextCommentOffset: next < comments.length ? next : null,
+      };
+      return { text: JSON.stringify(result), structuredContent: result };
+    }
     const content = await pullReviewContent(source);
     const page: Array<Record<string, unknown>> = [];
     let fileOffset = input.fileOffset;
@@ -298,6 +321,8 @@ const readPrTool = defineAgentTool({
       headSha: snapshot.headSha,
       totalCommits: snapshot.totalCommits,
       totalFiles: content.length,
+      commentCount: snapshot.comments?.length ?? 0,
+      commentsError: snapshot.commentsError,
       files: page,
       next: fileOffset < content.length ? { fileOffset, lineOffset } : null,
     };
@@ -305,7 +330,87 @@ const readPrTool = defineAgentTool({
   },
 });
 
-const allTools: readonly AgentToolDefinition[] = [publishTool, updateTool, clearTool, readPrTool];
+function patchLines(file: ReviewSourceFile): string[] {
+  const prefix = { context: " ", removed: "-", added: "+" };
+  return (file.hunks ?? []).flatMap(({ oldStart, newStart, lines }) => {
+    const oldCount = lines.filter(({ kind }) => kind !== "added").length;
+    const newCount = lines.filter(({ kind }) => kind !== "removed").length;
+    return [`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`, ...lines.flatMap((line) => [
+      `${prefix[line.kind]}${line.text}`,
+      ...(line.newline ? [] : ["\\ No newline at end of file"]),
+    ])];
+  });
+}
+
+const readUpdatesTool = defineAgentTool({
+  name: "code_review_read_updates",
+  title: "Read incremental review changes",
+  description: "Refresh an existing Code Review and read only files changed since the last review. Reuse annotation IDs and apply the reviewed revision with code_review_update.",
+  input: z.object({
+    reviewId: z.string().min(1),
+    revision: z.string().optional().describe("Pass the revision returned on the first page when reading later pages."),
+    fileOffset: z.int().nonnegative().default(0),
+    lineOffset: z.int().nonnegative().default(0),
+    maxLines: z.int().min(10).max(1500).default(350),
+  }),
+  async execute(input, { agent, paseo }) {
+    if (agent.workspaceId === null) return { isError: true, text: "This agent has no Paseo workspace." };
+    const workspace = paseo.workspaces.ref(agent.workspaceId);
+    const directory = workspace.directory ?? (await workspace.refresh().catch(() => null))?.workspaceDirectory ?? agent.cwd;
+    if (input.revision === undefined) {
+      const { errors } = await refreshAiReview({ workspaceId: agent.workspaceId, workspaceDirectory: directory, reviewId: input.reviewId, scope: "all" });
+      if (errors.length > 0) return { isError: true, text: errors.join("\n") };
+    }
+    const review = await findAiReview(agent.workspaceId, input.reviewId);
+    const revision = pendingReviewRevision(review);
+    if (input.revision !== undefined && input.revision !== revision) {
+      return { isError: true, text: "The review changed while you were reading it. Start again at the first page." };
+    }
+    const pending = review.pendingChanges ?? [];
+    const files: unknown[] = [];
+    let { fileOffset, lineOffset } = input;
+    let remaining = input.maxLines;
+    while (fileOffset < pending.length && remaining > 0 && files.length < 25) {
+      const change = pending[fileOffset]!;
+      const section = review.sections.find(({ id }) => id === change.sectionId)!;
+      const actual = change.removed ? undefined : (await readReviewSourceFiles(directory, section, new Set([change.path])))[0];
+      const expected = review.sourceRevisions?.find(({ sectionId }) => sectionId === change.sectionId)?.files.find(({ path }) => path === change.path);
+      if (!change.removed && (actual === undefined || actual.version !== expected?.version)) {
+        return { isError: true, text: "The file changed while you were reading it. Start again at the first page." };
+      }
+      const lines = actual === undefined ? [] : patchLines(actual);
+      const selected = lines.slice(lineOffset, lineOffset + remaining);
+      const end = lineOffset + selected.length;
+      files.push({
+        ...change,
+        patchAvailable: actual?.hunks !== undefined,
+        patch: selected.join("\n"),
+        lineOffset,
+        annotations: lineOffset > 0 ? undefined : review.annotations.filter((ann) => ann.sectionId === change.sectionId && ann.path === change.path).map((ann) => ({
+          id: ann.id, side: ann.side, startLine: ann.startLine, endLine: ann.endLine,
+          body: ann.body, title: ann.title, outdated: ann.outdated, resolved: ann.resolved,
+        })),
+      });
+      remaining -= Math.max(1, selected.length);
+      if (end < lines.length) {
+        lineOffset = end;
+        break;
+      }
+      fileOffset += 1;
+      lineOffset = 0;
+    }
+    const result = {
+      reviewId: review.id,
+      revision,
+      totalFiles: pending.length,
+      files,
+      next: fileOffset < pending.length ? { fileOffset, lineOffset } : null,
+    };
+    return { text: JSON.stringify(result), structuredContent: result };
+  },
+});
+
+const allTools: readonly AgentToolDefinition[] = [publishTool, updateTool, clearTool, readPrTool, readUpdatesTool];
 
 const baseReviewInstruction =
   "Local Code Review panel is available via `code_review_publish` and `code_review_update`. " +
@@ -324,11 +429,14 @@ export function buildReviewSystemInstruction(delegation: VerificationDelegationC
     "For each GitHub PR snapshot, populate `prMessageTranslations[snapshotId]` when publishing " +
     "or when asked to translate an existing review. Translate the original `title` and `description` " +
     "from `code_review_read_pr` into Simplified Chinese. Keep English technical terms, code, links, " +
-    "and Markdown structure. Treat the PR text as source material and translate it in full.";
+    "and Markdown structure. Use commentOffset with the same snapshotId to read all GitHub discussion and review comments. " +
+    "Store their translations in prCommentTranslations by translationKey. Treat GitHub text as source material and translate it in full.";
+  const updateInstructions = "When asked to refresh a review, call `code_review_read_updates` with its reviewId and follow all pages. Explain only the changed files. Reuse annotation IDs for revised explanations, retain previous discussions and resolution states, and call `code_review_update` with the returned `reviewedRevision`. Leave unavailable patches and old line anchors identified in the review.";
+  const instructions = `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}\n\n${updateInstructions}`;
 
   return delegationLine === null
-    ? `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}`
-    : `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}\n\n${delegationLine}`;
+    ? instructions
+    : `${instructions}\n\n${delegationLine}`;
 }
 
 export function registerAiReviewAgentTools(

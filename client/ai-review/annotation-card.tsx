@@ -373,7 +373,8 @@ export function AnnotationCard({
 
   const meta = categoryMeta(annotation.category);
   const accent = toneColor(theme, meta.tone);
-  const rangeText = formatLineRange(annotation.startLine, annotation.endLine, annotation.side);
+  const rangeText = (annotation.outdated === true ? "Earlier revision · " : "") +
+    formatLineRange(annotation.startLine, annotation.endLine, annotation.side);
   const collapsedPreview = useMemo(() => {
     if (annotation.title !== undefined && annotation.title.trim().length > 0) {
       return annotation.title.trim();
@@ -1232,6 +1233,7 @@ export function LineCommentCard({
                 : "行内意见 · 已发回原对话"}
           </Text>
           <Text style={styles.range}>
+            {comment.outdated === true ? "Earlier revision · " : ""}
             {formatLineRange(comment.startLine, comment.endLine, comment.side)}
           </Text>
           {hasUnreadUpdate ? (

@@ -10,13 +10,13 @@ Enable plugins on a Paseo 0.20.0 or later daemon (`pluginsEnabled: true`). Insta
 paseo plugin install git:Lemover/Code-Review
 ```
 
-Run `paseo plugin update code-review` to get a newer revision of the same Git source. Open a workspace session after installation. The plugin attaches `code_review_publish`, `code_review_update`, `code_review_clear`, and `code_review_read_pr` to interactive workspace agents via Paseo's `agent.open.before` hook.
+Run `paseo plugin update code-review` to get a newer revision of the same Git source. Open a workspace session after installation. The plugin attaches `code_review_publish`, `code_review_update`, `code_review_read_updates`, `code_review_clear`, and `code_review_read_pr` to interactive workspace agents via Paseo's `agent.open.before` hook.
 
 ## Review inputs
 
 - **Live local Git** — Ask the agent to review local changes relative to the development branch's base. `working` reviews retain a starting point and `range` reviews with `to: "WORKTREE"` include committed and uncommitted changes. The `directory` and `files` fields scope the review. `git.worktree` selects the checkout.
 - **Supplied diff** — Ask the agent to publish the actual unified patch with its explanations using `source: { kind: "patch", patch: "..." }`. The patch is stored with the review and renders independently of a repository or worktree. Use paths relative to the section, matching annotation paths.
-- **GitHub PR** — Give the agent a URL such as `https://github.com/OWNER/REPO/pull/123` and ask it to review the PR in Code Review. `code_review_read_pr` retrieves the file changes and commits, saves a revision-specific snapshot, and provides exact patch pages for the agent's line-anchored annotations. The returned `pull-request` source references that snapshot. Request a new PR review after the remote head changes.
+- **GitHub PR** — Give the agent a URL such as `https://github.com/OWNER/REPO/pull/123` and ask it to review the PR in Code Review. `code_review_read_pr` saves the files, commits, and GitHub discussions. It provides exact patch pages for line-anchored annotations and comment pages for translation.
 
 Live local reviews require `git` on the daemon's `PATH`. Public PRs can be read using `curl`. An authenticated GitHub CLI (`gh`) enables access to private PRs. The daemon uses `proxychains` when available. The review identifies incomplete file patches and GitHub API limits.
 
@@ -49,6 +49,24 @@ Open an agent session in a Paseo workspace with Code Review loaded. Ask the agen
   ]
 }
 ```
+
+## Refresh an existing review
+
+The panel follows local Git changes and checks the current GitHub PR about every two minutes while open. Use **Refresh** to check immediately. Existing local reviews start tracking changes from their first successful refresh. Replacing a supplied patch with `code_review_update` also identifies changed files.
+
+Changed files are marked **Needs review**. Choose **Review updates** to ask the source agent to read just those files with `code_review_read_updates` and apply the result to the same review. Existing explanation IDs, replies, drafts, and resolution states carry over. A discussion follows its line when the refreshed diff has an unambiguous match. Older discussions with no verified line remain accessible in their file. If the code changes during the AI review, the agent checks the new revision before updating it.
+
+## GitHub comments
+
+Line and file comments appear with the corresponding file. Current line comments appear below the matching hunk when visible. Older comments, file-level comments, and comments on hidden lines appear in the file's discussion area. In an individual commit view, file discussions label line numbers from the overall PR diff. The **PR Message (Chinese)** panel includes PR discussion and review summaries. Expand a GitHub comment to read the original, its Simplified Chinese translation, or a link back to GitHub.
+
+Ask the agent to translate comments when publishing a review. After a refresh, use the translation button in **PR Message (Chinese)** for any new or edited comments. Existing translations carry over when the original text is unchanged. Technical terms, identifiers, code, links, and Markdown structure are preserved in translation.
+
+## Read more file context
+
+Use **Show lines above** or **Show lines below** at the gaps in a diff to reveal more context in blocks of up to 20 lines. **Hide context** collapses the expanded lines. **View full file** opens a numbered, syntax-highlighted view with 200 lines per page. **Back to diff** returns to the discussion and changes.
+
+The text comes from the selected worktree, Git index, commit, or saved GitHub PR revision. Deleted files show the previous content. For a supplied unified patch with omitted lines, include `source.fileContents` with entries of the form `{ "path": "src/file.ts", "text": "Complete file text" }` to enable context and full-file viewing.
 
 ## Features
 

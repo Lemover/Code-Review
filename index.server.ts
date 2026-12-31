@@ -5,6 +5,7 @@ import {
   discoverWorkspaceGitRepos,
   listAiReviewSectionCommits,
   listAiReviewSectionFiles,
+  readAiReviewFileLines,
   readAiReviewSectionDiff,
   resolveAiReviewSectionLinks,
 } from "./server/ai-review-diff";
@@ -13,6 +14,7 @@ import {
   handleAiReviewMarkSent,
   handleAiReviewReply,
   listAiReviews,
+  refreshAiReview,
   watchAiReviews,
 } from "./server/ai-review-store";
 import { registerAiReviewAgentTools } from "./server/ai-review-tools";
@@ -37,6 +39,7 @@ import { listBranches, readComparison } from "./server/comparison";
 import { readContents } from "./server/contents";
 import { applyFile, applyLines, applyMode, readDiff } from "./server/diff";
 import { readFetched } from "./server/fetched";
+import { readPrComments } from "./server/github-review";
 import { applyGroup, readGroup } from "./server/groups";
 import { syntaxColors } from "./server/highlight";
 import { ignore, readExcludesFile, readPatterns } from "./server/ignore";
@@ -51,9 +54,12 @@ import { readVersion, watchChanges } from "./server/versions";
 import { inTurns } from "./server/workspace-metadata";
 import {
   aiReviewDeleteRpc,
+  aiReviewFileLinesRpc,
   aiReviewGitReposRpc,
   aiReviewListRpc,
   aiReviewMarkSentRpc,
+  aiReviewPrCommentsRpc,
+  aiReviewRefreshRpc,
   aiReviewReplyRpc,
   aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
@@ -157,7 +163,10 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   server.handle(settlePostingRpc, async () => ({ isSettled: true }));
   server.handle(aiReviewListRpc, listAiReviews);
   server.handle(aiReviewWatchRpc, watchAiReviews);
+  server.handle(aiReviewRefreshRpc, refreshAiReview);
+  server.handle(aiReviewPrCommentsRpc, readPrComments);
   server.handle(aiReviewSectionDiffRpc, readAiReviewSectionDiff);
+  server.handle(aiReviewFileLinesRpc, readAiReviewFileLines);
   server.handle(aiReviewSectionFilesRpc, listAiReviewSectionFiles);
   server.handle(aiReviewSectionCommitsRpc, listAiReviewSectionCommits);
   server.handle(aiReviewSectionLinksRpc, resolveAiReviewSectionLinks);
