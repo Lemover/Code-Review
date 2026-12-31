@@ -28,7 +28,7 @@ const annotationInputSchema = z.object({
   id: z.string().min(1).optional().describe("Optional stable ID so later updates preserve replies"),
   sectionId: z.string().min(1).describe("Must match one of sections[].id"),
   path: z.string().min(1).describe("File path relative to that section's directory"),
-  side: z.enum(["new", "old"]).optional().describe("Defaults to 'new'"),
+  side: z.enum(["new", "old"]).optional().describe("Use the new side for additions and replacements, and the old side for standalone deletions. Defaults to 'new'."),
   startLine: z
     .int()
     .positive()
@@ -52,6 +52,8 @@ const prMessageTranslationsInput = prMessageTranslationsSchema.optional().descri
 const prCommentTranslationsInput = prCommentTranslationsSchema.optional().describe(
   "Map each comment's translationKey from code_review_read_pr to its Simplified Chinese Markdown translation. Preserve English technical terms, links, and code.",
 );
+
+const replacementInstructions = "Treat the removed and added lines of a replacement as one change. Write a single explanation comparing the previous behavior with the new behavior and explaining why it changed. Anchor it to the exact new line range. Use the old side for a standalone deletion.";
 
 const publishTool = defineAgentTool({
   name: "code_review_publish",
@@ -82,7 +84,7 @@ const publishTool = defineAgentTool({
       ),
     annotations: z
       .array(annotationInputSchema)
-      .describe("Explanations shown directly beside the diff hunks or at file level"),
+      .describe("Explanations shown beside the diff or at file level. " + replacementInstructions),
     replace: z
       .boolean()
       .optional()
@@ -150,9 +152,9 @@ const updateTool = defineAgentTool({
     upsertSections: z.array(reviewSectionSchema).optional(),
     upsertAnnotations: z.array(annotationInputSchema.extend({
       mergeAnnotationIds: z.array(z.string().min(1)).optional().describe(
-        "With reviewedRevision, include other related explanation IDs covered by this rewrite. Reuse an existing ID and write one new body that integrates the applicable reasoning from all explanations and the current diff. Historical discussions are retained.",
+        "Include the other explanation IDs covered by one synthesized explanation. Pass reviewedRevision for changed code. For saved explanations split across a replacement, keep the new-side ID and range and include the old-side ID without reviewedRevision. Historical discussions are retained.",
       ),
-    })).optional(),
+    })).optional().describe(replacementInstructions),
     removeAnnotationIds: z.array(z.string().min(1)).optional().describe(
       "With reviewedRevision, remove earlier explanations only when the pending diff confirms their code is gone and has no replacement.",
     ),
@@ -499,7 +501,7 @@ export function buildReviewSystemInstruction(delegation: VerificationDelegationC
     "When the user explicitly asks to rebase a branch with an existing Code Review, start with code_review_rebase. " +
     "If it stops on conflicts, resolve and stage the affected files in the selected worktree and call code_review_rebase with action 'continue'. " +
     "Use the tool for every continuation so Git conflict ranges can be recorded. After it completes, apply the incremental review workflow above to pending files on the same review ID. Explain conflict resolutions on the affected ranges and preserve resolved status for unaffected explanations.";
-  const instructions = `${baseReviewInstruction}\n\n${sourceInstructions}\n\n${translationInstructions}\n\n${updateInstructions}\n\n${rebaseInstructions}`;
+  const instructions = `${baseReviewInstruction}\n\n${replacementInstructions}\n\n${sourceInstructions}\n\n${translationInstructions}\n\n${updateInstructions}\n\n${rebaseInstructions}`;
 
   return delegationLine === null
     ? instructions

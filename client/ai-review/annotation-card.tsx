@@ -174,6 +174,7 @@ function useEnsureBoxInView(boxId: string): { ensure: () => void; cancel: () => 
 
 export interface AnnotationCardProps {
   annotation: ReviewAnnotation;
+  embedded?: boolean | undefined;
   highlighted: boolean;
   hasUnreadUpdate: boolean;
   hasNewAgentReply: boolean;
@@ -284,6 +285,7 @@ function HistoryReplyRow({
 
 export function AnnotationCard({
   annotation,
+  embedded = false,
   highlighted,
   hasUnreadUpdate,
   hasNewAgentReply,
@@ -428,6 +430,7 @@ export function AnnotationCard({
               : theme.colors.surface1,
           opacity: showResolved && collapsed ? 0.78 : 1,
         },
+        embedded: { borderRightWidth: 0, borderLeftWidth: 0, borderTopWidth: 0, borderRadius: 0 },
         headerRow: {
           flexDirection: "row",
           alignItems: "center",
@@ -676,7 +679,7 @@ export function AnnotationCard({
   }
 
   return (
-    <View ref={setCardNode} nativeID={cardAnchorId} style={styles.card}>
+    <View ref={setCardNode} nativeID={cardAnchorId} style={[styles.card, embedded && styles.embedded]}>
       <View style={styles.headerRow}>
         <Pressable
           accessibilityRole="button"

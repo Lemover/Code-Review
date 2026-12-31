@@ -17,6 +17,8 @@ import type {
 } from "../../shared/ai-review";
 import type { diffRpc } from "../../shared/diff";
 import type { EnterBehavior } from "../../shared/settings";
+import { blocksOf, type IndexedLine, type NumberedLine } from "../lines";
+import type { Row } from "../side-by-side";
 
 type Diff = RpcOutput<typeof diffRpc>;
 type Hunk = Diff["hunks"][number];
@@ -282,9 +284,9 @@ export function hunkSpansOf(hunks: readonly Hunk[]): HunkSpan[] {
     return {
       index,
       oldStart: hunk.oldStart,
-      oldEnd: oldCount > 0 ? hunk.oldStart + oldCount - 1 : hunk.oldStart,
+      oldEnd: hunk.oldStart + oldCount - 1,
       newStart: hunk.newStart,
-      newEnd: newCount > 0 ? hunk.newStart + newCount - 1 : hunk.newStart,
+      newEnd: hunk.newStart + newCount - 1,
     };
   });
 }
@@ -299,7 +301,7 @@ function findMatchingHunkIndex(
     const s = side === "old" ? span.oldStart : span.newStart;
     const e = side === "old" ? span.oldEnd : span.newEnd;
 
-    if (startLine <= e && endLine >= s) {
+    if (s <= e && startLine <= e && endLine >= s) {
       return span.index;
     }
   }
@@ -410,6 +412,60 @@ export function matchAnnotationsToHunks(
     unmatchedAnnotations,
     unmatchedComments,
   };
+}
+
+export function replacementAnnotationLayout(
+  lines: readonly NumberedLine[],
+  rows: readonly Row[] | undefined,
+  annotations: readonly ReviewAnnotation[],
+  byLine: ReadonlyMap<string, { annotations: ReviewAnnotation[] }>,
+) {
+  const annotationsByRow = new Map<number, ReviewAnnotation[]>();
+  const previousById = new Map<string, ReviewAnnotation>();
+  if (annotations.length === 0) return { annotationsByRow, previousById };
+
+  const rowOf = lines.map((_, index) => index);
+  rows?.forEach(({ old, new: next }, index) => {
+    if (old !== undefined) rowOf[old.index] = index;
+    if (next !== undefined) rowOf[next.index] = index;
+  });
+  const afterReplacement = [...rowOf];
+  const inHunk = new Set(annotations.map(({ id }) => id));
+
+  function wholeSide(side: ReviewAnnotation["side"], changed: readonly IndexedLine[]) {
+    const start = changed[0]?.line;
+    const end = changed.at(-1)?.line;
+    const first = side === "old" ? start?.oldNumber : start?.newNumber;
+    const last = side === "old" ? end?.oldNumber : end?.newNumber;
+    if (last === undefined) return [];
+    return (byLine.get(lineAnchorKey(side, last))?.annotations ?? []).filter((note) =>
+      inHunk.has(note.id) && note.startLine === first && (note.endLine ?? note.startLine) === last,
+    );
+  }
+
+  for (const block of blocksOf(lines)) {
+    if (!("removed" in block) || block.removed.length === 0 || block.added.length === 0) continue;
+    const changed = [...block.removed, ...block.added];
+    let lastRow = 0;
+    for (const { index } of changed) lastRow = Math.max(lastRow, rowOf[index]!);
+    for (const { index } of changed) afterReplacement[index] = lastRow;
+
+    const old = wholeSide("old", block.removed);
+    const next = wholeSide("new", block.added);
+    if (old.length === 1 && next.length === 1) previousById.set(next[0]!.id, old[0]!);
+  }
+
+  for (const [index, { newNumber, oldNumber }] of lines.entries()) {
+    for (const [side, number] of [["new", newNumber], ["old", oldNumber]] as const) {
+      if (number === undefined) continue;
+      const atLine = byLine.get(lineAnchorKey(side, number));
+      if (atLine === undefined || atLine.annotations.length === 0) continue;
+      const row = afterReplacement[index]!;
+      const placed = atLine.annotations.filter(({ id }) => inHunk.has(id));
+      if (placed.length > 0) annotationsByRow.set(row, [...(annotationsByRow.get(row) ?? []), ...placed]);
+    }
+  }
+  return { annotationsByRow, previousById };
 }
 
 export function isLineInAnnotation(

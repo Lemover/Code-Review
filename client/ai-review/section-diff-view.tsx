@@ -77,6 +77,7 @@ import {
   lineAnchorKey,
   matchAnnotationsToHunks,
   parseManualGitTargetInput,
+  replacementAnnotationLayout,
   sourceBadgeLabel,
   sectionSourceCacheKey,
 } from "./review-helpers";
@@ -85,6 +86,7 @@ import { useSectionCommits } from "./review-queries";
 
 type Diff = RpcOutput<typeof diffRpc>;
 type Hunk = Diff["hunks"][number];
+type ConsolidateReplacement = (previous: ReviewAnnotation, next: ReviewAnnotation) => void;
 
 const noRanges: readonly TextRange[] = [];
 const noFound: readonly FoundRange[] = [];
@@ -158,6 +160,7 @@ export interface SectionDiffViewProps {
   onChangeDraftText: (annotationId: string, text: string) => void;
   onSendImmediateReply: (annotationId: string) => Promise<void>;
   onDeleteReply: (annotationId: string, replyId: string) => Promise<void>;
+  onConsolidateReplacement?: ConsolidateReplacement | undefined;
   onAddLineComment: (
     path: string,
     side: "new" | "old",
@@ -294,6 +297,7 @@ function HunkBlock({
   onChangeDraftText,
   onSendImmediateReply,
   onDeleteReply,
+  onConsolidateReplacement,
   onAddLineComment,
   onEditLineComment,
   onDeleteLineComment,
@@ -336,6 +340,7 @@ function HunkBlock({
   onChangeDraftText: (annotationId: string, text: string) => void;
   onSendImmediateReply: (annotationId: string) => Promise<void>;
   onDeleteReply: (annotationId: string, replyId: string) => Promise<void>;
+  onConsolidateReplacement?: ConsolidateReplacement | undefined;
   onAddLineComment: (
     path: string,
     side: "new" | "old",
@@ -365,6 +370,11 @@ function HunkBlock({
     () => (sideBySide ? rowsOf(lines, pairing.partners) : undefined),
     [sideBySide, lines, pairing.partners],
   );
+  const { annotationsByRow, previousById } = useMemo(
+    () => replacementAnnotationLayout(lines, rows, hunkAnnotations, byLine),
+    [lines, rows, hunkAnnotations, byLine],
+  );
+  const commentIds = useMemo(() => new Set(hunkComments.map(({ id }) => id)), [hunkComments]);
 
   const oldCount = useMemo(() => lines.filter((l) => l.kind !== "added").length, [lines]);
   const newCount = useMemo(() => lines.filter((l) => l.kind !== "removed").length, [lines]);
@@ -449,6 +459,20 @@ function HunkBlock({
           borderBottomWidth: 1,
           borderColor: theme.colors.border,
         },
+        replacementCard: {
+          borderWidth: 1,
+          borderLeftWidth: 3,
+          borderColor: theme.colors.border,
+          borderLeftColor: theme.colors.accent,
+          borderRadius: 8,
+          overflow: "hidden",
+        },
+        combineButton: {
+          alignSelf: "flex-start",
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+        },
+        combineLabel: { fontSize: fonts.small, fontWeight: "600", color: theme.colors.accent },
         composerPad: {
           paddingHorizontal: 14,
           paddingVertical: 6,
@@ -502,41 +526,66 @@ function HunkBlock({
     }) === true;
   }
 
+  function renderAnnotation(ann: ReviewAnnotation, embedded = false): ReactElement {
+    return (
+      <AnnotationCard
+        key={ann.id}
+        annotation={ann}
+        embedded={embedded}
+        highlighted={ann.id === activeAnnotationId}
+        hasUnreadUpdate={unreadAnnotationIds.has(ann.id)}
+        hasNewAgentReply={newAgentReplyAnnotationIds.has(ann.id)}
+        awaitingReply={isAnnotationAwaitingReply(ann)}
+        draftText={draftTextOf(ann.id)}
+        savingDraft={savingDraftIds.has(ann.id)}
+        sending={sending}
+        onSelect={() => {
+          onClearAnnotationUnread(ann.id);
+          onSelectAnnotation(ann.id);
+        }}
+        onMarkRead={() => {
+          onClearAnnotationUnread(ann.id);
+        }}
+        onToggleResolved={(resolved) => {
+          onClearAnnotationUnread(ann.id);
+          onToggleResolved(ann.id, resolved);
+        }}
+        onChangeDraftText={(text) => {
+          onChangeDraftText(ann.id, text);
+        }}
+        onSendImmediateReply={() => onSendImmediateReply(ann.id)}
+        onDeleteReply={(replyId) => onDeleteReply(ann.id, replyId)}
+        theme={theme}
+      />
+    );
+  }
+
   function renderAnnotationCards(
     annotations: readonly ReviewAnnotation[],
     comments: readonly LineComment[],
   ): ReactElement[] {
+    const groupedPrevious = new Set(annotations.flatMap(({ id }) => {
+      const previous = previousById.get(id);
+      return previous !== undefined ? [previous.id] : [];
+    }));
     return [
-      ...annotations.map((ann) => (
-        <AnnotationCard
-          key={ann.id}
-          annotation={ann}
-          highlighted={ann.id === activeAnnotationId}
-          hasUnreadUpdate={unreadAnnotationIds.has(ann.id)}
-          hasNewAgentReply={newAgentReplyAnnotationIds.has(ann.id)}
-          awaitingReply={isAnnotationAwaitingReply(ann)}
-          draftText={draftTextOf(ann.id)}
-          savingDraft={savingDraftIds.has(ann.id)}
-          sending={sending}
-          onSelect={() => {
-            onClearAnnotationUnread(ann.id);
-            onSelectAnnotation(ann.id);
-          }}
-          onMarkRead={() => {
-            onClearAnnotationUnread(ann.id);
-          }}
-          onToggleResolved={(resolved) => {
-            onClearAnnotationUnread(ann.id);
-            onToggleResolved(ann.id, resolved);
-          }}
-          onChangeDraftText={(text) => {
-            onChangeDraftText(ann.id, text);
-          }}
-          onSendImmediateReply={() => onSendImmediateReply(ann.id)}
-          onDeleteReply={(replyId) => onDeleteReply(ann.id, replyId)}
-          theme={theme}
-        />
-      )),
+      ...annotations.flatMap((ann) => {
+        if (groupedPrevious.has(ann.id)) return [];
+        const previous = previousById.get(ann.id);
+        if (previous === undefined) return [renderAnnotation(ann)];
+        return [(
+          <View key={ann.id} style={styles.replacementCard}>
+            {renderAnnotation(previous, true)}
+            {renderAnnotation(ann, true)}
+            {onConsolidateReplacement === undefined ? null : (
+              <Pressable accessibilityRole="button" disabled={sending} style={styles.combineButton}
+                onPress={() => onConsolidateReplacement(previous, ann)}>
+                <Text style={styles.combineLabel}>Combine explanations</Text>
+              </Pressable>
+            )}
+          </View>
+        )];
+      }),
       ...comments.map((cmt) => (
         <LineCommentCard
           key={cmt.id}
@@ -562,6 +611,23 @@ function HunkBlock({
         />
       )),
     ];
+  }
+
+  function renderInlineCards(row: number, key: string, oldNumber?: number, newNumber?: number): ReactElement | null {
+    if (showBeside) return null;
+    const annotations = annotationsByRow.get(row) ?? [];
+    const comments = new Map<string, LineComment>();
+    for (const [side, number] of [["new", newNumber], ["old", oldNumber]] as const) {
+      if (number === undefined) continue;
+      for (const comment of byLine.get(lineAnchorKey(side, number))?.lineComments ?? []) {
+        if (commentIds.has(comment.id)) comments.set(comment.id, comment);
+      }
+    }
+    return annotations.length === 0 && comments.size === 0 ? null : (
+      <View key={`${key}:cards`} style={styles.inlineCardsWrap}>
+        {renderAnnotationCards(annotations, [...comments.values()])}
+      </View>
+    );
   }
 
   function renderComposerIfAt(side: "new" | "old", lineNumber: number | undefined): ReactElement | null {
@@ -600,51 +666,10 @@ function HunkBlock({
 
   const codeElements =
     rows !== undefined
-      ? rows.flatMap((row) => {
+      ? rows.flatMap((row, index) => {
           const rKey = rowKey(row);
           const oldLine = row.old?.line;
           const newLine = row.new?.line;
-          const inlineCards: ReactElement[] = [];
-
-          if (!showBeside) {
-            const oldBucket =
-              oldLine?.oldNumber !== undefined
-                ? byLine.get(lineAnchorKey("old", oldLine.oldNumber))
-                : undefined;
-            const newBucket =
-              newLine?.newNumber !== undefined
-                ? byLine.get(lineAnchorKey("new", newLine.newNumber))
-                : undefined;
-            const seenAnn = new Set<string>();
-            const seenCmt = new Set<string>();
-            const anns: ReviewAnnotation[] = [];
-            const cmts: LineComment[] = [];
-
-            for (const bucket of [newBucket, oldBucket]) {
-              for (const ann of bucket?.annotations ?? []) {
-                if (!seenAnn.has(ann.id)) {
-                  seenAnn.add(ann.id);
-                  anns.push(ann);
-                }
-              }
-
-              for (const cmt of bucket?.lineComments ?? []) {
-                if (!seenCmt.has(cmt.id)) {
-                  seenCmt.add(cmt.id);
-                  cmts.push(cmt);
-                }
-              }
-            }
-
-            if (anns.length > 0 || cmts.length > 0) {
-              inlineCards.push(
-                <View key={`${rKey}:cards`} style={styles.inlineCardsWrap}>
-                  {renderAnnotationCards(anns, cmts)}
-                </View>,
-              );
-            }
-          }
-
           const composerNode =
             renderComposerIfAt("new", newLine?.newNumber) ??
             renderComposerIfAt("old", oldLine?.oldNumber);
@@ -703,58 +728,13 @@ function HunkBlock({
               })}
             </View>,
             ...(composerNode !== null ? [<View key={`${rKey}:cmp`}>{composerNode}</View>] : []),
-            ...inlineCards,
+            renderInlineCards(index, rKey, oldLine?.oldNumber, newLine?.newNumber),
           ];
         })
       : lines.flatMap((line, idx) => {
           const lKey = lineKey(line);
           const anchor = defaultSideAndLine(line);
           const cellHoverKey = `${lKey}:inline`;
-          const inlineCards: ReactElement[] = [];
-
-          if (!showBeside) {
-            const seenAnn = new Set<string>();
-            const seenCmt = new Set<string>();
-            const anns: ReviewAnnotation[] = [];
-            const cmts: LineComment[] = [];
-
-            const lookups: (readonly ["new" | "old", number])[] = [];
-
-            if (line.newNumber !== undefined) {
-              lookups.push(["new", line.newNumber]);
-            }
-
-            if (line.oldNumber !== undefined) {
-              lookups.push(["old", line.oldNumber]);
-            }
-
-            for (const [s, n] of lookups) {
-              const bucket = byLine.get(lineAnchorKey(s, n));
-
-              for (const ann of bucket?.annotations ?? []) {
-                if (!seenAnn.has(ann.id)) {
-                  seenAnn.add(ann.id);
-                  anns.push(ann);
-                }
-              }
-
-              for (const cmt of bucket?.lineComments ?? []) {
-                if (!seenCmt.has(cmt.id)) {
-                  seenCmt.add(cmt.id);
-                  cmts.push(cmt);
-                }
-              }
-            }
-
-            if (anns.length > 0 || cmts.length > 0) {
-              inlineCards.push(
-                <View key={`${lKey}:cards`} style={styles.inlineCardsWrap}>
-                  {renderAnnotationCards(anns, cmts)}
-                </View>,
-              );
-            }
-          }
-
           const composerNode =
             renderComposerIfAt("new", line.newNumber) ?? renderComposerIfAt("old", line.oldNumber);
           const isMatchingRow = isSearchLine(line);
@@ -796,7 +776,7 @@ function HunkBlock({
               />
             </View>,
             ...(composerNode !== null ? [<View key={`${lKey}:cmp`}>{composerNode}</View>] : []),
-            ...inlineCards,
+            renderInlineCards(idx, lKey, line.oldNumber, line.newNumber),
           ];
         });
 
@@ -912,6 +892,7 @@ function FileCard({
   onChangeDraftText,
   onSendImmediateReply,
   onDeleteReply,
+  onConsolidateReplacement,
   onAddLineComment,
   onEditLineComment,
   onDeleteLineComment,
@@ -962,6 +943,7 @@ function FileCard({
   onChangeDraftText: (annotationId: string, text: string) => void;
   onSendImmediateReply: (annotationId: string) => Promise<void>;
   onDeleteReply: (annotationId: string, replyId: string) => Promise<void>;
+  onConsolidateReplacement?: ConsolidateReplacement | undefined;
   onAddLineComment: (
     path: string,
     side: "new" | "old",
@@ -1457,6 +1439,7 @@ function FileCard({
                     onChangeDraftText={onChangeDraftText}
                     onSendImmediateReply={onSendImmediateReply}
                     onDeleteReply={onDeleteReply}
+                    onConsolidateReplacement={onConsolidateReplacement}
                     onAddLineComment={onAddLineComment}
                     onEditLineComment={onEditLineComment}
                     onDeleteLineComment={onDeleteLineComment}
@@ -1593,6 +1576,7 @@ export function SectionDiffView({
   onChangeDraftText,
   onSendImmediateReply,
   onDeleteReply,
+  onConsolidateReplacement,
   onAddLineComment,
   onEditLineComment,
   onDeleteLineComment,
@@ -2690,6 +2674,8 @@ export function SectionDiffView({
                         onChangeDraftText={onChangeDraftText}
                         onSendImmediateReply={onSendImmediateReply}
                         onDeleteReply={onDeleteReply}
+                        onConsolidateReplacement={selectedCommitHash === null && gitOverride === undefined && !review.rebaseInProgress
+                          ? onConsolidateReplacement : undefined}
                         onAddLineComment={onAddLineComment}
                         onEditLineComment={onEditLineComment}
                         onDeleteLineComment={onDeleteLineComment}

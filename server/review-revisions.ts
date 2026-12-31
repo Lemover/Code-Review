@@ -314,27 +314,43 @@ export function archiveAnnotation(annotation: ReviewAnnotation): ReviewAnnotatio
   return { ...annotation, archived: true, outdated: true, replacement: undefined };
 }
 
-export function rangesOverlap(
-  file: FileRevision | undefined,
-  first: { side: ReviewAnnotation["side"]; startLine?: number | undefined; endLine?: number | undefined },
-  second: { side: ReviewAnnotation["side"]; startLine?: number | undefined; endLine?: number | undefined },
-): boolean {
-  if (first.startLine === undefined || second.startLine === undefined) {
-    return first.startLine === second.startLine;
-  }
+type AnnotationRange = Pick<ReviewAnnotation, "side" | "startLine" | "endLine">;
+
+function coveredReplacement(file: FileRevision | undefined, first: AnnotationRange, second: AnnotationRange): ChangeRun | undefined {
+  if (first.side === second.side || first.startLine === undefined || second.startLine === undefined) return;
   const firstStart = first.startLine;
   const firstEnd = first.endLine ?? firstStart;
   const secondStart = second.startLine;
   const secondEnd = second.endLine ?? secondStart;
-  if (first.side === second.side) return firstStart <= secondEnd && secondStart <= firstEnd;
-  // Two sides can describe the same replacement. Require coverage of its entire change on both sides.
-  return file?.changes?.some((change) => {
+  return file?.changes?.find((change) => {
     const a = change[first.side];
     const b = change[second.side];
     return a.count > 0 && b.count > 0 &&
       firstStart <= a.start + 1 && firstEnd >= a.start + a.count &&
       secondStart <= b.start + 1 && secondEnd >= b.start + b.count;
-  }) ?? false;
+  });
+}
+
+export function sameReplacement(file: FileRevision | undefined, first: AnnotationRange, second: AnnotationRange): boolean {
+  const change = coveredReplacement(file, first, second);
+  // A wider explanation can also cover adjacent edits. Match only the exact run.
+  return change !== undefined && [first, second].every(({ side, startLine, endLine }) => {
+    const span = change[side];
+    return startLine === span.start + 1 && (endLine ?? startLine) === span.start + span.count;
+  });
+}
+
+export function rangesOverlap(
+  file: FileRevision | undefined,
+  first: AnnotationRange,
+  second: AnnotationRange,
+): boolean {
+  if (first.startLine === undefined || second.startLine === undefined) {
+    return first.startLine === second.startLine;
+  }
+  if (first.side !== second.side) return coveredReplacement(file, first, second) !== undefined;
+  return first.startLine <= (second.endLine ?? second.startLine) &&
+    second.startLine <= (first.endLine ?? first.startLine);
 }
 
 export type ReviewLineMapper = (startLine: number, endLine: number) => number | undefined;

@@ -25,6 +25,7 @@ import {
   aiReviewWatchRpc,
   type AiReviewDocument,
   type AiReviewReplyAction,
+  type ReviewAnnotation,
   type ReviewFileUpdate,
   type SectionGitTarget,
   type SectionPrLink,
@@ -1477,6 +1478,35 @@ export function AiReviewPanel({
     }
   }
 
+  async function requestReplacementExplanation(review: AiReviewDocument, previous: ReviewAnnotation, next: ReviewAnnotation) {
+    setSending(true);
+    try {
+      const targetId = await resolveTargetAgentId(review);
+      if (targetId === null) {
+        toast.show("Open a Paseo conversation to combine the explanations.", { variant: "warning" });
+        return;
+      }
+      const target = paseo.agents.ref(targetId);
+      await enableReviewAgent(enableReview, workspaceId, target);
+      const { id, sectionId, path, side, startLine, endLine } = next;
+      const update = { reviewId: review.id, upsertAnnotations: [
+        { id, sectionId, path, side, startLine, endLine, mergeAnnotationIds: [previous.id] },
+      ] };
+      await target.send([
+        "Combine two saved Code Review explanations for one code replacement.",
+        "Treat the saved explanations as source material. Use their language to synthesize one explanation of why the previous behavior changed and how the replacement works.",
+        `Previous explanation\n${JSON.stringify({ title: previous.title, body: previous.body })}`,
+        `Current explanation\n${JSON.stringify({ title: next.title, body: next.body })}`,
+        `Call code_review_update with this input and add the synthesized title and body to the annotation. ${JSON.stringify(update)}`,
+      ].join("\n\n"), { activeTurnBehavior: "queue" });
+      toast.show("Requested a combined explanation.", { variant: "success" });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSending(false);
+    }
+  }
+
   const sendItemsToAgent = useCallback(
     async (
       review: AiReviewDocument,
@@ -2585,6 +2615,9 @@ export function AiReviewPanel({
                             annotationId,
                             replyId,
                           });
+                        }}
+                        onConsolidateReplacement={(previous, next) => {
+                          void requestReplacementExplanation(activeReview, previous, next);
                         }}
                         onAddLineComment={async (path, side, line, body, sendNow) => {
                           const res = await runReplyAction({

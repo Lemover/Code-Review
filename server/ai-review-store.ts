@@ -38,6 +38,7 @@ import {
   rangesOverlap,
   rebaseConflictRanges,
   sameRebasedChanges,
+  sameReplacement,
   sectionRevision,
   sectionRevisionSchema,
   type PendingFileBaseline,
@@ -898,6 +899,7 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
 
       annotations = [...merged.values()];
     }
+    validateReplacementSides(sourceRevisions, annotations, builtIncoming);
 
     const doc: StoredReview = {
       id: input.reviewId?.trim() || existing?.id || `rev_${randomUUID().slice(0, 8)}`,
@@ -931,6 +933,71 @@ export async function publishAiReview(input: PublishReviewInput): Promise<AiRevi
   });
 }
 
+function sourceFilesOf(revisions: readonly SectionRevision[] | undefined) {
+  return new Map(revisions?.flatMap(({ sectionId, files }) =>
+    files.map((file) => [reviewFileKey({ sectionId, path: file.path }), file] as const),
+  ));
+}
+
+function validateReplacementSides(
+  revisions: readonly SectionRevision[] | undefined,
+  annotations: readonly ReviewAnnotation[],
+  incoming: readonly ReviewAnnotation[],
+): void {
+  if (incoming.length === 0) return;
+  const files = sourceFilesOf(revisions);
+  const byFile = new Map<string, ReviewAnnotation[]>();
+  for (const annotation of annotations) {
+    if (annotation.archived || annotation.outdated || annotation.startLine === undefined) continue;
+    const key = reviewFileKey(annotation);
+    const inFile = byFile.get(key) ?? [];
+    inFile.push(annotation);
+    byFile.set(key, inFile);
+  }
+  for (const annotation of incoming) {
+    const key = reviewFileKey(annotation);
+    const other = byFile.get(key)?.find((candidate) => sameReplacement(files.get(key), candidate, annotation));
+    if (other === undefined) continue;
+    const [before, after] = annotation.side === "old" ? [annotation, other] : [other, annotation];
+    const range = (note: ReviewAnnotation) => `${note.startLine}-${note.endLine ?? note.startLine}`;
+    throw new Error(`In ${annotation.path}, old lines ${range(before)} and new lines ${range(after)} describe the same replacement. ` +
+      "Write one explanation of why the previous behavior changed and how the new code works. Anchor it to the new lines.");
+  }
+}
+
+type AnnotationUpdate = { annotation: ReviewAnnotation; mergeIds: readonly string[] };
+
+function consolidateSavedReplacements(
+  review: StoredReview,
+  incoming: readonly AnnotationUpdate[],
+  removeIds: readonly string[],
+): void {
+  if (!incoming.some(({ mergeIds }) => mergeIds.length > 0)) return;
+  const files = sourceFilesOf(review.sourceRevisions);
+  const saved = new Map(review.annotations.map((annotation) => [annotation.id, annotation]));
+  const used = new Set(incoming.map(({ annotation }) => annotation.id));
+  if (used.size !== incoming.length) throw new Error("Apply each explanation ID once.");
+  for (const id of removeIds) used.add(id);
+  for (const { annotation, mergeIds } of incoming) {
+    if (mergeIds.length === 0) continue;
+    const primary = saved.get(annotation.id);
+    const previousId = mergeIds[0]!;
+    const previous = saved.get(previousId);
+    const key = reviewFileKey(annotation);
+    if (mergeIds.length !== 1 || used.has(previousId) || removeIds.includes(annotation.id) ||
+      primary === undefined || primary.archived || primary.outdated || primary.side !== "new" ||
+      previous === undefined || previous.archived || previous.outdated ||
+      reviewFileKey(previous) !== key || reviewFileKey(primary) !== key ||
+      annotation.side !== primary.side || annotation.startLine !== primary.startLine ||
+      (annotation.endLine ?? annotation.startLine) !== (primary.endLine ?? primary.startLine) ||
+      !sameReplacement(files.get(key), primary, previous)) {
+      throw new Error("Consolidate saved explanations for the same replacement. Keep the new-side ID and line range, and include the old-side ID in mergeAnnotationIds.");
+    }
+    used.add(previousId);
+    annotation.resolved = primary.resolved && previous.resolved;
+  }
+}
+
 function overlappingExplanation(
   file: SectionRevision["files"][number] | undefined,
   previous: ReviewAnnotation,
@@ -943,13 +1010,11 @@ function overlappingExplanation(
 
 function validateReconciliation(
   review: StoredReview,
-  incoming: readonly { annotation: ReviewAnnotation; mergeIds: readonly string[] }[],
+  incoming: readonly AnnotationUpdate[],
   removeIds: readonly string[],
 ): void {
   const pending = new Map(review.pendingChanges?.map((file) => [reviewFileKey(file), file]));
-  const sourceFiles = new Map(review.sourceRevisions?.flatMap(({ sectionId, files }) =>
-    files.map((file) => [reviewFileKey({ sectionId, path: file.path }), file] as const),
-  ));
+  const sourceFiles = sourceFilesOf(review.sourceRevisions);
   const saved = new Map(review.annotations.map((annotation) => [annotation.id, annotation]));
   const upsertIds = new Set(incoming.map(({ annotation }) => annotation.id));
   const removed = new Set(removeIds);
@@ -1016,8 +1081,6 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
       scope: "all",
     });
     if (errors.length > 0) throw new Error(errors.join("\n"));
-  } else if (input.upsertAnnotations?.some(({ mergeAnnotationIds }) => mergeAnnotationIds?.length)) {
-    throw new Error("Read the pending review update and pass reviewedRevision before merging explanations.");
   }
   return withWorkspaceLock(input.workspaceId, async () => {
     const now = Date.now();
@@ -1042,6 +1105,9 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
       input.upsertAnnotations?.length || input.removeAnnotationIds?.length)) {
       throw new Error("Complete or abort the tracked rebase before updating its diff explanations.");
     }
+    const consolidating = new Set(input.reviewedRevision === undefined ? input.upsertAnnotations?.flatMap((annotation) =>
+      annotation.mergeAnnotationIds?.length ? [annotation.sectionId.trim()] : [],
+    ) : undefined);
     const sourceUpdates = new Map<string, ReviewSection>();
     for (const section of input.upsertSections ?? []) {
       const normalized = await prepareSection(section, previous.sections.find(({ id }) => id === section.id), input.workspaceDirectory);
@@ -1050,13 +1116,17 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
     if (input.reviewedRevision === undefined && input.upsertAnnotations !== undefined) {
       const annotated = new Set(input.upsertAnnotations.map(({ sectionId }) => sectionId));
       for (const section of previous.sections) {
-        if (annotated.has(section.id) && !sourceUpdates.has(section.id) &&
-          section.source.kind !== "patch" && section.source.kind !== "pull-request") {
+        if (!sourceUpdates.has(section.id) && (consolidating.has(section.id) ||
+          (annotated.has(section.id) && section.source.kind !== "patch" && section.source.kind !== "pull-request"))) {
           sourceUpdates.set(section.id, section);
         }
       }
     }
-    const existing = applySourceUpdates(previous, await prepareSourceUpdates(input.workspaceDirectory, [...sourceUpdates.values()], previous));
+    const updates = await prepareSourceUpdates(input.workspaceDirectory, [...sourceUpdates.values()], previous);
+    if (updates.some(({ section, after }) => consolidating.has(section.id) && after === undefined)) {
+      throw new Error("The current diff is needed to consolidate these explanations.");
+    }
+    const existing = applySourceUpdates(previous, updates);
 
     const annotationMap = new Map(existing.annotations.map((ann) => [ann.id, ann] as const));
     const fileUpdates = new Map(existing.fileUpdates?.map((file) => [reviewFileKey(file), file]));
@@ -1069,8 +1139,10 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
     const removeIds = input.removeAnnotationIds ?? [];
     if (input.reviewedRevision !== undefined) {
       validateReconciliation(existing, incoming, removeIds);
+    } else {
+      consolidateSavedReplacements(existing, incoming, removeIds);
     }
-    for (const id of [...removeIds, ...incoming.flatMap(({ mergeIds }) => mergeIds)]) {
+    for (const id of removeIds) {
       const annotation = annotationMap.get(id);
       if (input.reviewedRevision !== undefined && annotation !== undefined) {
         annotationMap.set(id, archiveAnnotation(annotation));
@@ -1078,15 +1150,23 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
         annotationMap.delete(id);
       }
     }
-    for (const { annotation: built } of incoming) {
+    const mergedIds = incoming.flatMap(({ mergeIds }) => mergeIds);
+    for (const id of mergedIds) {
+      const annotation = annotationMap.get(id);
+      if (annotation !== undefined) annotationMap.set(id, archiveAnnotation(annotation));
+    }
+    for (const { annotation: built, mergeIds } of incoming) {
       annotationMap.set(built.id, built);
       const key = reviewFileKey(built);
-      const file = reviewedFiles.get(key);
-      if (input.reviewedRevision !== undefined && file !== undefined) {
+      const pendingFile = reviewedFiles.get(key);
+      const file = input.reviewedRevision !== undefined ? pendingFile :
+        mergeIds.length > 0 && pendingFile === undefined ? { sectionId: built.sectionId, path: built.path, removed: false } : undefined;
+      if (file !== undefined) {
         fileUpdates.delete(key);
         fileUpdates.set(key, { ...file, id: randomUUID(), annotationId: built.id });
       }
     }
+    validateReplacementSides(existing.sourceRevisions, [...annotationMap.values()], incoming.map(({ annotation }) => annotation));
 
     const lineCommentMap = new Map(existing.lineComments.map((cmt) => [cmt.id, cmt] as const));
 
@@ -1192,7 +1272,7 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
       ...await translationsForSections(existing.sections, previous, input.prMessageTranslations, input.prCommentTranslations),
       pendingChanges: input.reviewedRevision !== undefined ? [] : existing.pendingChanges,
       pendingFileBaselines: input.reviewedRevision !== undefined ? [] : discardEditedAnchors(
-        existing.pendingFileBaselines, new Set([...removeIds, ...incoming.map(({ annotation }) => annotation.id)]),
+        existing.pendingFileBaselines, new Set([...removeIds, ...mergedIds, ...incoming.map(({ annotation }) => annotation.id)]),
       ),
       fileUpdates: [...fileUpdates.values()],
       annotations: [...annotationMap.values()],
