@@ -7,6 +7,7 @@ import type {
   FileStatus,
   GitRepoTargetInput,
   ReviewSection,
+  ReviewSearchHit,
   SectionCommit,
   SectionDiffStats,
   SectionFileDiff,
@@ -15,11 +16,13 @@ import type {
   WorkspaceGitRepo,
   aiReviewFileLinesRpc,
   aiReviewGitReposRpc,
+  aiReviewSearchRpc,
   aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
   aiReviewSectionFilesRpc,
   aiReviewSectionLinksRpc,
 } from "../shared/ai-review";
+import { reviewSearchPageSize } from "../shared/ai-review";
 import { largestContents } from "../shared/contents";
 import { collapsed, generatedPaths } from "./collapse";
 import { readContents } from "./contents";
@@ -1291,6 +1294,93 @@ export async function readAiReviewSectionDiff({
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+type SearchInput = RpcInput<typeof aiReviewSearchRpc>;
+
+async function* diffsForSearch(
+  { workspaceDirectory, hideWhitespace }: SearchInput,
+  { section, gitOverride }: SearchInput["sections"][number],
+): AsyncGenerator<{ path: string; diff: UnhighlightedDiff | undefined }> {
+  const files = new Set(section.files?.map(normalizeRelPath));
+  const includes = (path: string) => files.size === 0 || files.has(path);
+
+  if (section.source.kind === "pull-request") {
+    const content = await pullReviewContent(section.source);
+    for (const file of content.toSorted((a, b) => compareGitHubDiffPath(a.path, b.path))) {
+      if (includes(file.path)) yield { path: file.path, diff: pullFileDiff(file, hideWhitespace) };
+    }
+    return;
+  }
+  if (section.source.kind === "patch") {
+    for (const { path, diff } of suppliedFiles(section.source, hideWhitespace)) {
+      if (includes(path)) yield { path, diff };
+    }
+    return;
+  }
+
+  const { location, baseArgs, entries } = await sectionGitChanges(workspaceDirectory, section, gitOverride, undefined);
+  const sorted = entries.toSorted((a, b) => compareGitHubDiffPath(a.displayPath, b.displayPath));
+  for (let start = 0; start < sorted.length; start += 16) {
+    yield* await Promise.all(sorted.slice(start, start + 16).map(async (entry) => ({
+      path: entry.displayPath,
+      diff: await readSingleGitDiff(location.repoDir, baseArgs, entry, hideWhitespace).catch(() => undefined),
+    })));
+  }
+}
+
+export async function searchAiReview(input: SearchInput): Promise<RpcOutput<typeof aiReviewSearchRpc>> {
+  const needle = new RegExp(input.query.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "iu");
+  const hits: ReviewSearchHit[] = [];
+  const unavailableSections: string[] = [];
+  let lineCount = 0;
+  let fileCount = 0;
+  let skippedFiles = 0;
+
+  for (const scope of input.sections) {
+    const sectionId = scope.section.id;
+    try {
+      for await (const { path, diff } of diffsForSearch(input, scope)) {
+        if (diff === undefined || !textDiffKinds.has(diff.kind)) {
+          skippedFiles += 1;
+          continue;
+        }
+        const previousCount = lineCount;
+        for (const [hunkIndex, hunk] of diff.hunks.entries()) {
+          let oldLine = hunk.oldStart;
+          let newLine = hunk.newStart;
+          for (const { kind, text } of hunk.lines) {
+            const side = kind === "removed" ? "old" : "new";
+            const line = side === "old" ? oldLine : newLine;
+            if (kind !== "added") oldLine += 1;
+            if (kind !== "removed") newLine += 1;
+            if (kind === "context" || line < 1) continue;
+
+            const match = needle.exec(text);
+            if (match === null) continue;
+            lineCount += 1;
+            if (lineCount <= input.offset || hits.length >= reviewSearchPageSize) continue;
+
+            const column = match.index;
+            const end = column + match[0].length;
+            const from = Math.max(0, column - 64);
+            const to = Math.min(text.length, end + 96);
+            hits.push({
+              sectionId, path, side, line, hunkIndex, column, version: diff.version,
+              before: (from === 0 ? "" : "…") + text.slice(from, column),
+              match: match[0],
+              after: text.slice(end, to) + (to === text.length ? "" : "…"),
+            });
+          }
+        }
+        if (lineCount > previousCount) fileCount += 1;
+      }
+    } catch {
+      unavailableSections.push(sectionId);
+    }
+  }
+
+  return { hits, lineCount, fileCount, skippedFiles, unavailableSections };
 }
 
 export async function listAiReviewSectionFiles({

@@ -285,6 +285,42 @@ export const aiReviewSectionDiffRpc = defineRpc({
   }),
 });
 
+const reviewSearchHitSchema = reviewHunkLocationSchema.extend({
+  sectionId: z.string(),
+  path: z.string(),
+  version: z.string(),
+  hunkIndex: z.int().nonnegative(),
+  column: z.int().nonnegative(),
+  before: z.string(),
+  match: z.string(),
+  after: z.string(),
+});
+
+export type ReviewSearchHit = z.infer<typeof reviewSearchHitSchema>;
+export const reviewSearchPageSize = 50;
+export const reviewSearchMaxQueryLength = 256;
+
+export const aiReviewSearchRpc = defineRpc({
+  name: "ai-review.search",
+  input: z.object({
+    workspaceDirectory: z.string().min(1),
+    sections: z.array(z.object({
+      section: reviewSectionSchema,
+      gitOverride: sectionGitTargetSchema.optional(),
+    })),
+    query: z.string().trim().min(1).max(reviewSearchMaxQueryLength),
+    hideWhitespace,
+    offset: z.int().nonnegative().default(0),
+  }),
+  output: z.object({
+    hits: z.array(reviewSearchHitSchema),
+    lineCount: z.int().nonnegative(),
+    fileCount: z.int().nonnegative(),
+    skippedFiles: z.int().nonnegative(),
+    unavailableSections: z.array(z.string()),
+  }),
+});
+
 export const aiReviewFileLinesRpc = defineRpc({
   name: "ai-review.file-lines",
   input: aiReviewSectionDiffRpc.input.omit({ expandPaths: true }).extend({

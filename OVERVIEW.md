@@ -9,6 +9,7 @@ Code Review is a Paseo workspace plugin built on Better Diff. Review live local 
 5. Local edits and new GitHub revisions update the same review. **Unread updates** jumps to the new code or updated explanations. **Review updates** asks the agent to inspect the pending hunks. The complete diff and existing discussion stay available.
 6. Expand GitHub comments in a file or under **PR Message (Chinese)** to see the original and translation. Send review feedback to the source agent and use **Unread replies** to jump to its responses.
 7. Expand skipped lines around a change or select **View full file** to read the selected Git or GitHub revision with line numbers.
+8. Choose **Search** to find a keyword in added or removed lines across the review. Select a result to jump to that line in **All changes**.
 
 ## Setup and requirements
 

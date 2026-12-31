@@ -73,6 +73,7 @@ The text comes from the selected worktree, Git index, commit, or saved GitHub PR
 ## Features
 
 - The **file tree** lists changed paths across repositories, subdirectories, and PRs. Each file shows resolved items out of the total. Mark an explanation or line comment resolved or reopen it to update the count immediately.
+- **Search** finds a literal keyword in added and removed lines across all sections of the review, including folded files. Enter a keyword and select a result to jump to its highlighted line in **All changes**. Search follows the whitespace setting.
 - **Inline and side-by-side diffs** show syntax-highlighted changes and line-anchored explanations. Change the layout under **Settings → Plugins → Code Review** or in the toolbar. Live Git sections refresh when files or commits change.
 - Expand **Commits** in the sidebar to inspect parent relationships, branch commits, or recent local history. Select a commit to filter the diff. **All changes** restores the full review and the previous file selection. GitHub snapshots also support per-commit diffs.
 - **PR Message (Chinese)** shows the PR author's translated title and description in a collapsible panel under the AI summary. Drag its bottom separator to resize the reading area. Choose **Request translation** when a saved review has no translation.

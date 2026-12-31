@@ -25,7 +25,6 @@ import {
   type AiReviewDocument,
   type AiReviewReplyAction,
   type ReviewFileUpdate,
-  type ReviewHunkLocation,
   type SectionGitTarget,
   type SectionPrLink,
   type ThreadReply,
@@ -85,6 +84,7 @@ import {
   type ScrollRequest,
 } from "./section-diff-view";
 import { ReviewNavigator, type CommitSelection } from "./review-navigator";
+import { ReviewSearch } from "./review-search";
 
 export interface AiReviewPanelProps {
   workspaceId: string;
@@ -709,6 +709,7 @@ export function AiReviewPanel({
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [searchReviewId, setSearchReviewId] = useState<string | null>(null);
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const [scrollRequest, setScrollRequest] = useState<ScrollRequest | null>(null);
   const scrollNonceRef = useRef(0);
@@ -1699,6 +1700,7 @@ export function AiReviewPanel({
     Math.max(180, Math.min(width, Math.max(180, Math.min(480, panelWidth - 320))));
   const sidebarWidth = compact ? panelWidth : clampSidebarWidth(wantedSidebarWidth ?? 280);
   const commitSelection = commitNavigation?.reviewId === activeReviewId ? commitNavigation : null;
+  const searchOpen = activeReviewId !== null && activeReviewId === searchReviewId;
   const currentScope =
     activeSection === undefined
       ? null
@@ -1783,19 +1785,13 @@ export function AiReviewPanel({
     if (compact) setNavigationVisible(false);
   }
 
-  function jumpToDiscussion(
-    sectionId: string,
-    path: string,
-    key: string,
-    replyId?: string,
-    updateHunk?: ReviewHunkLocation | null,
-  ) {
+  function jumpToDiff(sectionId: string, target: Omit<ScrollRequest, "nonce">) {
     setCommitSelection(null);
     setActiveTab(sectionId);
-    setSelectedFile(path);
-    setActiveAnnotationId(key.startsWith("ann:") ? key.slice(4) : null);
+    setSelectedFile(target.path);
+    setActiveAnnotationId(target.key.startsWith("ann:") ? target.key.slice(4) : null);
     scrollNonceRef.current += 1;
-    setScrollRequest({ key, path, nonce: scrollNonceRef.current, replyId, updateHunk });
+    setScrollRequest({ ...target, nonce: scrollNonceRef.current });
     if (compact) setNavigationVisible(false);
   }
 
@@ -1804,7 +1800,7 @@ export function AiReviewPanel({
       openOverview();
     } else {
       const prefix = reply.kind === "annotation" ? "ann" : "cmt";
-      jumpToDiscussion(reply.sectionId, reply.path, `${prefix}:${reply.threadId}`, reply.id);
+      jumpToDiff(reply.sectionId, { path: reply.path, key: `${prefix}:${reply.threadId}`, replyId: reply.id });
     }
     setReplyJump((previous) => ({ id: reply.id, nonce: (previous?.nonce ?? 0) + 1 }));
   }
@@ -1812,9 +1808,9 @@ export function AiReviewPanel({
   function openUnreadUpdate(update: ReviewFileUpdate) {
     markReplyRead(update.id);
     if (update.annotationId !== undefined) {
-      jumpToDiscussion(update.sectionId, update.path, `ann:${update.annotationId}`);
+      jumpToDiff(update.sectionId, { path: update.path, key: `ann:${update.annotationId}` });
     } else {
-      jumpToDiscussion(update.sectionId, update.path, `file:${update.path}`, undefined, update.hunks?.[0] ?? null);
+      jumpToDiff(update.sectionId, { path: update.path, key: `file:${update.path}`, updateHunk: update.hunks?.[0] ?? null });
     }
   }
 
@@ -2222,6 +2218,17 @@ export function AiReviewPanel({
           <View style={styles.topBarActions}>
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel="Search changes"
+              accessibilityState={{ expanded: searchOpen }}
+              style={styles.toolBtn}
+              onPress={() => setSearchReviewId(searchOpen ? null : activeReview.id)}
+            >
+              <Icon name="Search" size={14} color={searchOpen ? theme.colors.accent : theme.colors.foregroundMuted} />
+              {!compact ? <Text style={styles.toolBtnText}>Search</Text> : null}
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
               style={[
                 styles.toolBtn,
                 effectiveHideWhitespace && {
@@ -2387,6 +2394,24 @@ export function AiReviewPanel({
         </ScrollView>
       ) : null}
 
+      {activeReview !== undefined && searchOpen ? (
+        <ReviewSearch
+          key={activeReview.id}
+          review={activeReview}
+          workspaceDirectory={workspaceDirectory}
+          gitOverrides={sectionGitOverrides}
+          hideWhitespace={effectiveHideWhitespace}
+          refreshToken={refreshToken}
+          selectedHit={scrollRequest?.searchHit}
+          onOpenHit={(hit) => {
+            setReplyJump(null);
+            jumpToDiff(hit.sectionId, { path: hit.path, key: `file:${hit.path}`, searchHit: hit });
+          }}
+          onClose={() => setSearchReviewId(null)}
+          theme={theme}
+        />
+      ) : null}
+
       {reviewsQuery.isPending ? (
         <Loading />
       ) : activeReview === undefined ? (
@@ -2461,7 +2486,7 @@ export function AiReviewPanel({
                     onOpenPrUrl={openPrInBrowser}
                     onJumpToAnnotation={(sectionId, path, annotationId) => {
                       setReplyJump(null);
-                      jumpToDiscussion(sectionId, path, `ann:${annotationId}`);
+                      jumpToDiff(sectionId, { path, key: `ann:${annotationId}` });
                     }}
                     onRequestPrMessageTranslation={requestPrMessageTranslation}
                     availableHeight={reviewMainHeight}

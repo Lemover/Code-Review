@@ -24,6 +24,7 @@ import {
   type PrCommentTranslations,
   type ReviewAnnotation,
   type ReviewHunkLocation,
+  type ReviewSearchHit,
   type ReviewSection,
   type SectionFileDiff,
   type SectionGitTarget,
@@ -103,10 +104,21 @@ export interface ScrollRequest {
   nonce: number;
   replyId?: string | undefined;
   updateHunk?: ReviewHunkLocation | null | undefined;
+  searchHit?: ReviewSearchHit | undefined;
 }
 
 function diffAnchor(path: string, hunkIndex?: number): string {
   return `diff:${JSON.stringify([path, hunkIndex])}`;
+}
+
+function searchAnchor(hit: ReviewSearchHit): string {
+  return `search:${JSON.stringify([hit.sectionId, hit.path, hit.side, hit.line])}`;
+}
+
+interface SearchLineSelection {
+  hit: ReviewSearchHit;
+  nonce: number;
+  onLayout: (row: View | null, nonce: number) => void;
 }
 
 export interface SectionDiffViewProps {
@@ -255,6 +267,7 @@ function HunkBlock({
   path,
   hunk,
   hunkIndex,
+  searchLine,
   sideBySide,
   showBeside,
   rightRailWidth,
@@ -292,6 +305,7 @@ function HunkBlock({
   path: string;
   hunk: Hunk;
   hunkIndex: number;
+  searchLine?: SearchLineSelection | undefined;
   sideBySide: boolean;
   showBeside: boolean;
   rightRailWidth: number;
@@ -338,6 +352,8 @@ function HunkBlock({
   const diffStyles = useStyles(theme);
   const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
   const fonts = useContext(FontSizesContext);
+  const scrollContainerId = useContext(ScrollContainerIdContext);
+  const searchRow = useRef<View>(null);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
   const lines = useMemo(() => numberLines(hunk), [hunk]);
@@ -353,6 +369,24 @@ function HunkBlock({
     () => hunkAnnotations.find((ann) => ann.id === activeAnnotationId),
     [hunkAnnotations, activeAnnotationId],
   );
+  const hit = searchLine?.hit;
+  const found: readonly FoundRange[] = hit === undefined ? noFound : [
+    { start: hit.column, end: hit.column + hit.match.length, current: true },
+  ];
+
+  function isSearchLine(line: NumberedLine | undefined, side?: "old" | "new") {
+    return hit !== undefined && line !== undefined &&
+      (side === undefined || side === hit.side) && lineNumberOnSide(line, hit.side) === hit.line;
+  }
+
+  function searchRowProps(current: boolean) {
+    if (!current || searchLine === undefined || scrollContainerId === null) return undefined;
+    return {
+      nativeID: `${scrollContainerId}__${searchAnchor(searchLine.hit)}`,
+      ref: searchRow,
+      onLayout: Platform.OS === "web" ? undefined : () => searchLine.onLayout(searchRow.current, searchLine.nonce),
+    };
+  }
 
   const styles = useMemo(
     () =>
@@ -602,9 +636,10 @@ function HunkBlock({
           const composerNode =
             renderComposerIfAt("new", newLine?.newNumber) ??
             renderComposerIfAt("old", oldLine?.oldNumber);
+          const isMatchingRow = isSearchLine(oldLine, "old") || isSearchLine(newLine, "new");
 
           return [
-            <View key={rKey} style={diffStyles.line}>
+            <View key={isMatchingRow ? `${rKey}:${searchLine?.nonce}` : rKey} style={diffStyles.line} {...searchRowProps(isMatchingRow)}>
               {sides.map((side) => {
                 const shown = row[side];
                 const num = shown === undefined ? undefined : lineNumberOnSide(shown.line, side);
@@ -630,7 +665,7 @@ function HunkBlock({
                         side={side}
                         selectable
                         changes={pairing.changes[shown.index] ?? noRanges}
-                        found={noFound}
+                        found={isSearchLine(shown.line, side) ? found : noFound}
                         pointer={{
                           onPointerEnter: () => {
                             setHoveredKey(cellHoverKey);
@@ -709,9 +744,11 @@ function HunkBlock({
 
           const composerNode =
             renderComposerIfAt("new", line.newNumber) ?? renderComposerIfAt("old", line.oldNumber);
+          const isMatchingRow = isSearchLine(line);
 
           return [
-            <View key={lKey} style={lineHighlightStyle(line)}>
+            <View key={isMatchingRow ? `${lKey}:${searchLine?.nonce}` : lKey}
+              style={lineHighlightStyle(line)} {...searchRowProps(isMatchingRow)}>
               <DiffLine
                 id={`air:${path}:${String(hunkIndex)}:i:${String(idx)}`}
                 line={line}
@@ -719,7 +756,7 @@ function HunkBlock({
                 side={undefined}
                 selectable
                 changes={pairing.changes[idx] ?? noRanges}
-                found={noFound}
+                found={isMatchingRow ? found : noFound}
                 pointer={{
                   onPointerEnter: () => {
                     setHoveredKey(cellHoverKey);
@@ -822,6 +859,7 @@ export function SectionAutoRefresh({
 function FileCard({
   file,
   readSource,
+  searchLine,
   annotations,
   lineComments,
   prComments,
@@ -870,6 +908,7 @@ function FileCard({
 }: {
   file: SectionFileDiff;
   readSource: Omit<FileLinesSource, "path" | "version">;
+  searchLine?: SearchLineSelection | undefined;
   annotations: readonly ReviewAnnotation[];
   lineComments: readonly LineComment[];
   prComments: readonly PrComment[];
@@ -1372,6 +1411,8 @@ function FileCard({
                     path={file.path}
                     hunk={hunk}
                     hunkIndex={hunkIndex}
+                    searchLine={searchLine?.hit.hunkIndex === hunkIndex && searchLine.hit.version === file.version
+                      ? searchLine : undefined}
                     sideBySide={sideBySide}
                     showBeside={effectiveShowBeside}
                     rightRailWidth={rightRailWidth}
@@ -1564,8 +1605,22 @@ export function SectionDiffView({
   const fileVersionsBySectionRef = useRef(new Map<string, Map<string, string>>());
   const prevViewedSingleFileRef = useRef<{ sectionId: string; path: string } | null>(null);
   const clearFileUpdatesRef = useRef(onClearFileUpdates);
+  const activeScrollRequest = useRef(scrollRequest);
 
   clearFileUpdatesRef.current = onClearFileUpdates;
+  activeScrollRequest.current = scrollRequest;
+
+  const layoutSearchLine = useCallback((row: View | null, nonce: number) => {
+    if (Platform.OS === "web" || row === null) return;
+    const scroller = mainScrollRef.current as (NativeScrollView & { getInnerViewRef?: () => View | null }) | null;
+    const inner = scroller?.getInnerViewRef?.() ?? scroller?.getInnerViewNode();
+    if (scroller === null || inner == null) return;
+    row.measureLayout(inner, (_x, y) => {
+      if (activeScrollRequest.current?.nonce !== nonce) return;
+      scroller.scrollTo({ y: Math.max(0, y - 16), animated: false });
+      setPendingScroll((target) => target?.nonce === nonce ? null : target);
+    });
+  }, []);
 
   const handleExpandLargeFile = useCallback((path: string) => {
     setExpandedLargePaths((curr) => (curr.includes(path) ? curr : [...curr, path]));
@@ -1759,7 +1814,18 @@ export function SectionDiffView({
         Platform.OS === "web" && target.replyId !== undefined ? `reply:${target.replyId}` : null;
       const fileAnchor = diffAnchor(target.path);
       let key = replyKey ?? target.key;
-      if (target.updateHunk !== undefined) {
+      if (target.searchHit !== undefined) {
+        if (diffQuery.data === undefined || selectedCommitHash !== null) return false;
+        const file = diffQuery.data.files.find(({ path }) => path === target.path);
+        if (file !== undefined && !("error" in file)) {
+          if (file.collapsed !== undefined) return false;
+          if (file.version === target.searchHit.version) {
+            return scrollElementToTopInContainer(`${mainScrollId}__${searchAnchor(target.searchHit)}`, 16, mainScrollId);
+          }
+        }
+        if (diffQuery.isFetching) return false;
+        key = fileAnchor;
+      } else if (target.updateHunk !== undefined) {
         if (diffQuery.data === undefined) return false;
         const file = diffQuery.data.files.find(({ path }) => path === target.path);
         const location = target.updateHunk;
@@ -1793,7 +1859,7 @@ export function SectionDiffView({
 
       return true;
     },
-    [diffQuery.data, mainScrollId],
+    [diffQuery.data, diffQuery.isFetching, selectedCommitHash, mainScrollId],
   );
 
   const handleLayoutFile = useCallback(
@@ -2553,6 +2619,10 @@ export function SectionDiffView({
                         file={file}
                         readSource={{ workspaceDirectory, section, hideWhitespace, gitOverride,
                           commitHash: selectedCommitHash ?? undefined }}
+                        searchLine={selectedCommitHash === null && scrollRequest?.searchHit?.sectionId === section.id &&
+                          scrollRequest.path === file.path
+                          ? { hit: scrollRequest.searchHit, nonce: scrollRequest.nonce, onLayout: layoutSearchLine }
+                          : undefined}
                         annotations={fileAnns}
                         lineComments={fileCmts}
                         prComments={githubComments}

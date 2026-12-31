@@ -8,6 +8,7 @@ import {
   readAiReviewFileLines,
   readAiReviewSectionDiff,
   resolveAiReviewSectionLinks,
+  searchAiReview,
 } from "./server/ai-review-diff";
 import {
   handleAiReviewDelete,
@@ -61,6 +62,7 @@ import {
   aiReviewPrCommentsRpc,
   aiReviewRefreshRpc,
   aiReviewReplyRpc,
+  aiReviewSearchRpc,
   aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
   aiReviewSectionFilesRpc,
@@ -166,6 +168,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   server.handle(aiReviewRefreshRpc, refreshAiReview);
   server.handle(aiReviewPrCommentsRpc, readPrComments);
   server.handle(aiReviewSectionDiffRpc, readAiReviewSectionDiff);
+  server.handle(aiReviewSearchRpc, searchAiReview);
   server.handle(aiReviewFileLinesRpc, readAiReviewFileLines);
   server.handle(aiReviewSectionFilesRpc, listAiReviewSectionFiles);
   server.handle(aiReviewSectionCommitsRpc, listAiReviewSectionCommits);
